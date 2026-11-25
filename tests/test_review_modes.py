@@ -27,12 +27,13 @@ def test_normal_allows_classified_quality_warning_without_changing_verdict(field
 
 
 @pytest.mark.parametrize('field', ['identity_continuity_valid', 'primary_action_completed',
-    'requested_outcome_valid', 'action_handoff_valid', 'prop_continuity_valid',
+    'requested_outcome_valid', 'action_handoff_valid', 'boundary_continuity_valid', 'prop_continuity_valid',
     'reaction_causality_valid', 'action_geometry_valid', 'visual_invariants_valid'])
 @pytest.mark.parametrize('claimed_pass', [False, True])
 def test_serious_failure_cannot_be_hidden_by_normal_or_aggregate_pass(field, claimed_pass):
     review = reviewed(accepted=claimed_pass, blocking_valid=False, **{field: False})
     assert not decide_review(review, 'normal').allowed
+    assert not decide_review(review, 'strict').allowed
 
 
 def test_normal_does_not_treat_unknown_or_missing_handoff_as_minor():

@@ -10,6 +10,7 @@ import stat
 import tempfile
 
 import config
+from pipeline.fs_utils import sha256_json as _digest
 from pipeline.structured_response import load_unique_json
 from tools import ffmpeg_ops
 
@@ -18,10 +19,7 @@ FILENAME = 'delivery_checkpoint.json'
 VERSION = 'delivery-checkpoint-v1'
 MAX_BYTES = 4 * 1024 * 1024
 
-
-def _digest(value) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,
-                                     allow_nan=False).encode()).hexdigest()
+file_digest = _digest
 
 
 def _path(workspace, relative: str) -> Path:
@@ -55,6 +53,12 @@ def _context(workspace) -> str:
     storyboard = workspace.load_storyboard(include_observations=False)
     return _digest({'options': workspace.options.model_dump(mode='json'),
                     'storyboard': storyboard, 'model': config.SEEDANCE_MODEL})
+
+
+artifact_path = _path
+read_artifact = _artifact
+artifact_matches = _matches
+delivery_context = _context
 
 
 def _record_payload(record: dict) -> dict:
@@ -166,7 +170,9 @@ def resume_delivery(workspace) -> str | None:
         try:
             ffmpeg_ops.export_for_platform(str(master), platform, temporary)
             validation = ffmpeg_ops.validate_publish_ready(
-                temporary, platform=platform, expected_duration=base['validation']['duration'])
+                temporary, platform=platform,
+                expected_duration=base['validation'].get('video_duration', base['validation']['duration']),
+                duration_tolerance=.15)
             artifact = _artifact(Path(temporary))
             with open(temporary, 'rb') as handle:
                 os.fsync(handle.fileno())

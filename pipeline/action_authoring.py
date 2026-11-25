@@ -33,6 +33,9 @@ def format_authoring_slots(plan: dict) -> str:
     slots = []
     for slot in plan['slots']:
         context = {k: slot[k] for k in fields if k in slot}
+        if slot.get('performance_team'):
+            from pipeline.film_crew import assignment
+            context['动作组'] = assignment(slot['performance_team'])
         if slot.get('creative_direction'):
             context['creative_direction'] = creative_authoring_context(slot['creative_direction'])
         slots.append(context)
@@ -387,6 +390,8 @@ def compile_authored_storyboard(raw: dict, plan: dict) -> dict:
             compiled['result_policy'] = 'functional-v1'
         if slot.get('choreography') == 'flexible':
             compiled['execution_semantics'] = 'intent-bounded-v1'
+            if events and all(event.get('outcomes') for event in events):
+                compiled['timing_observation'] = 'sample-indices-v2'
             compiled['generation_direction'] = 'authored-staging-v1'
             compiled['generation_execution'] = 'scene-instructions-v2'
             compiled['media_selection'] = 'planned-prefix-v1'

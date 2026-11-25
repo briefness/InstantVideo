@@ -54,6 +54,8 @@ def sample_clip(video_path: str, shot: dict, *, scope: str, timestamps=None) -> 
     start = max(0., end - 2.) if scope == 'previous_tail' else 0.
     count = 9 if scope == 'previous_tail' else min(25, max(2, math.ceil(end * 4) + 1))
     times = sorted({round(start + (end - start) * i / (count - 1), 3) for i in range(count)})
+    if window and window.get('duration_evidence_sampling'):
+        times[-1] = end
     if timestamps is not None:
         times = list(timestamps)
         if (scope != 'current_clip' or not 1 <= len(times) <= 64 or times != sorted(set(times))
@@ -165,6 +167,15 @@ def motion_instruction(shot: dict) -> str:
         raise ValueError('运动交接协议不一致')
     validate_motion({k: motion[k] for k in ('summary', 'sample_indices')}, motion['evidence'])
     source = motion['evidence']['sources'][0]
-    return (f"Observed incoming motion over the prior video interval {source['start_seconds']:g}-{source['end_seconds']:g}s: "
-            + motion['summary'] + '. Continue this physical progress into the local work; do not replay the reference clip. '
-            'The original reference video is motion/identity guidance, not an enforced camera pose.')
+    match_text = ''
+    if shot.get('motion_match'):
+        from pipeline.motion_matching import match_instruction
+        match_text = ' ' + match_instruction(shot['motion_match'])
+    observation = (f"Observed incoming motion over the prior video interval "
+                   f"{source['start_seconds']:g}-{source['end_seconds']:g}s: " + motion['summary'])
+    score = (shot.get('successor_previs') or {}).get('score', {})
+    if score.get('cut_handoff', {}).get('history_source') == 'observation_only':
+        # Actual media roles are rendered once, by the material operation.
+        return observation + '.' + match_text
+    return (observation + '. Continue this physical progress into the local work; do not replay the reference clip. '
+            'The original reference video is motion/identity guidance, not an enforced camera pose.' + match_text)

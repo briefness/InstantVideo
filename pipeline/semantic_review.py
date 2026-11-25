@@ -41,7 +41,8 @@ from tools.frame_extractor import (
 )
 
 
-SEMANTIC_REVIEW_VERSION = "continuity-v29-sequence-reuse"
+SEMANTIC_REVIEW_VERSION = "continuity-v32-scoped-questions"
+_UNCHANGED_COMPOSITION_REASON = '镜头几何证据显示取景未变，不能以人物或道具移动代替计划切镜'
 _STANDARD_SAMPLING_POLICY = "five-point-v1"
 _CAUSAL_SAMPLING_POLICY = "adaptive-nine-point-v1"
 _STANDARD_COMPLETION_TOKENS = 4096
@@ -92,6 +93,8 @@ def _apply_causal_evidence_verdict(
         return
     parsed["effect_path_valid"] = True
     parsed["reaction_causality_valid"] = True
+    parsed["accepted"] = True
+    parsed["failure_reason"] = ""
 
 
 @dataclass(frozen=True)
@@ -264,10 +267,11 @@ class SemanticReview:
             and review.action_sequence_valid
             and review.creative_brief_valid
         )
-        reason = "" if objectively_valid else review.failure_reason
-        if not objectively_valid and not reason:
-            reason = _objective_failure_reason(review)
-        return replace(review, accepted=objectively_valid, failure_reason=reason)
+        accepted = review.accepted and objectively_valid
+        reason = "" if accepted else review.failure_reason
+        if not accepted and not reason:
+            reason = _objective_failure_reason(review) or "语义审查未通过"
+        return replace(review, accepted=accepted, failure_reason=reason)
 
 
 def _objective_failure_reason(review: SemanticReview) -> str:
@@ -389,6 +393,7 @@ class SemanticTakeReviewer:
         identity_reference_entities: list[str] | None = None,
         boundary_context: dict[str, Any] | None = None,
         identity_crop_entities: list[str] | None = None,
+        replay_reference_sources: list[dict] | None = None,
         previous_video_path: str | None = None,
         previous_shot: dict | None = None,
     ) -> SemanticReview:
@@ -426,21 +431,29 @@ class SemanticTakeReviewer:
                     scope='previous_clip' if shot.get('observed_origin') else 'previous_tail')
                 contract['previous_temporal_evidence'] = previous_history['manifest']
                 if shot.get('observed_origin'):
-                    from tools.sequence_reuse import measure_reuse
+                    from pipeline.reference_reuse import measure_reference_reuse
                     try:
-                        reuse = measure_reuse(previous_video_path, video_path,
-                                              previous_shot['duration'], shot['duration'])
+                        reuse = measure_reference_reuse(previous_video_path, video_path,
+                            previous_shot['duration'], shot['duration'], replay_reference_sources)
                     except (OSError, ValueError, subprocess.SubprocessError) as exc:
                         raise SemanticReviewUnavailableError('跨镜连续画面测量不可用；保留原片，不重拍') from exc
                     reuse_dir = self.cache_dir / 'sequence_reuse'
                     reuse_dir.mkdir(exist_ok=True)
                     _atomic_write_json(reuse_dir / f'{video_hash}.json', reuse)
-                    if reuse['status'] == 'replayed_prefix':
+                    contract['sequence_reuse_evidence'] = reuse
+                    if reuse['status'] in {'replayed_prefix', 'replayed_interval'}:
+                        interval = f"本镜{reuse['current_start_seconds']:g}秒起的{reuse['matched_seconds']:g}秒"
+                        if reuse.get('method') == 'registered_motion_landmarks':
+                            reason = (f"跨镜动态画面重演：{interval}内有"
+                                      f"{len(reuse['matched_bins_zero_based'])}个运动采样与已用原片"
+                                      f"{reuse['previous_start_seconds']:g}秒起的序列按相同时间顺序匹配，取景变化不能作为动作推进")
+                        else:
+                            reason = (f"跨镜动态画面重演：{interval}与已用原片"
+                                      f"{reuse['previous_start_seconds']:g}秒起的已用序列近似复制，不能作为新的动作推进")
                         return SemanticReview(accepted=False, required_entities_visible={},
                             action_geometry_valid=True, primary_action_completed=False,
                             observed_end_state={}, action_handoff_valid=False, boundary_continuity_valid=False,
-                            failure_reason=f"跨镜动态画面重演：本镜开头{reuse['matched_seconds']:g}秒与上一镜"
-                                f"{reuse['previous_start_seconds']:g}秒起的已用序列近似复制，不能作为新的动作推进")
+                            failure_reason=reason)
         state_handoff_review = bool(
             boundary_review
             and isinstance(boundary_context, dict)
@@ -459,6 +472,12 @@ class SemanticTakeReviewer:
         from pipeline.result_observations import (decode_observations, INSTRUCTION as RESULT_INSTRUCTION,
             SNAPSHOT_INSTRUCTION, LINKED_STATE_INSTRUCTION, ObservationUncertaintyError)
         completion = action_contract.review_projection.get('completion_contract')
+        from pipeline.review_policy import advisory_observations
+        advisory = advisory_observations(completion, self.review_mode)
+        if (completion and completion.get('evidence_policy') == 'grounded-requirements-v2'
+                and any(c.get('domain') in ('continuity','camera') for c in completion['criteria'].values())
+                and not previous_history):
+            raise SemanticReviewUnavailableError('跨镜任务等待上一镜与本镜的动态证据，尚未判定')
         from pipeline.observation_support import verify_support, apply_support, SupportJudgmentError
         support_evidence = None
         action_events = action_contract.review_projection.get('action_events') or []
@@ -548,6 +567,8 @@ class SemanticTakeReviewer:
                     if measurement != actual:
                         raise ValueError('镜头几何证据与原片不一致')
                     raw_camera = (cached.get('observation_response') or cached_review).get('composition_change_valid')
+                    if advisory and raw_camera is None and 'composition_change_valid' in (cached.get('observation_response') or {}):
+                        raw_camera = False
                     cached_review['composition_change_valid'] = composition_verdict(raw_camera, actual)
                 if completion:
                     cached_schema = _review_response_format(
@@ -566,12 +587,12 @@ class SemanticTakeReviewer:
                             scope='current_clip', timestamps=cached['sample_timestamps']))['manifest']
                             if temporal_review else None)
                         observation = apply_support(completion, observation, cached['support_evidence'],
-                                                    visual_manifest=visual_manifest)
+                                                    visual_manifest=visual_manifest, advisory=advisory)
                     elif cached_review.get('accepted') or (self.review_mode == 'normal'
                             and cached_review.get('primary_action_completed')):
                         raise ValueError('通过记录缺少独立观察支持证据')
                     normalized = decode_observations(observation, completion,
-                        cached_schema, len(cached['sample_timestamps']))
+                        cached_schema, len(cached['sample_timestamps']), advisory=advisory)
                     for key in ('accepted', 'primary_action_completed', 'narrative_state_change_valid',
                                 'observed_end_state', 'failure_reason'):
                         cached_review[key] = normalized[key]
@@ -598,6 +619,9 @@ class SemanticTakeReviewer:
                     _apply_event_evidence_verdict(cached_review, action_contract, cached.get('action_event_evidence'),
                         timestamps=cached.get('sample_timestamps'), media_duration=cached.get('media_duration'),
                         defer_timing_uncertainty=self.review_mode == 'normal')
+                if completion and geometry_review and measurement['status'] == 'unchanged':
+                    cached_review['failure_reason'] = '；'.join(filter(None, [cached_review.get('failure_reason'),
+                        _UNCHANGED_COMPOSITION_REASON]))
                 return SemanticReview.from_dict(
                     cached_review,
                     require_causality=causal_review,
@@ -617,17 +641,33 @@ class SemanticTakeReviewer:
                 pass
 
         unavailable_path = self.cache_dir / f'{video_hash}.evidence.json'
+        primary_replay = None
+        replay_judgment = False
         unavailable = _read_cache(unavailable_path, payload_field='response')
         if unavailable_path.exists() and unavailable is None:
             raise SemanticReviewUnavailableError('已保存的观察记录损坏；保留原片，未重复调用审查')
-        if (unavailable and unavailable.get('status') == 'unavailable'
+        if (unavailable and unavailable.get('status') in ('unavailable','support_failed')
                 and unavailable.get('video_hash') == video_hash
                 and unavailable.get('contract_hash') == contract_hash
                 and unavailable.get('evaluator_hash') == evaluator_hash):
             if completion:
-                if unavailable.get('failure_kind') in ('semantic_uncertainty', 'evidence_conflict'):
+                unresolved = unavailable.get('unresolved_criteria')
+                replay_judgment = (unavailable.get('failure_kind') in ('semantic_uncertainty', 'evidence_conflict')
+                    and isinstance(unresolved, list) and bool(unresolved)
+                    and all(isinstance(k, str) and k in advisory for k in unresolved))
+                if unavailable.get('failure_kind') and unavailable.get('failure_reason') and not replay_judgment:
                     raise SemanticReviewUnavailableError(unavailable['failure_reason'])
-                raise SemanticReviewUnavailableError('已有未完成或不可用的观察记录；保留原片，未重复调用审查或生成')
+                from pipeline.support_record import primary_for_judgment, primary_for_selection
+                from pipeline.observation_support import assert_support_available
+                try:
+                    primary_replay = (primary_for_judgment(self.cache_dir, unavailable) if replay_judgment
+                                      else primary_for_selection(self.cache_dir,unavailable))
+                    if primary_replay is None:
+                        assert_support_available(self.cache_dir,video_hash)
+                except (ValueError,TypeError,KeyError) as exc:
+                    raise SemanticReviewUnavailableError(str(exc)) from exc
+                if primary_replay is None:
+                    raise SemanticReviewUnavailableError('已有未完成或不可用的观察记录；保留原片，未重复调用审查或生成')
             assessment = unavailable.get('event_assessment')
             if assessment is not None:
                 if not isinstance(assessment, dict) or not isinstance(assessment.get('timing'), dict):
@@ -639,38 +679,43 @@ class SemanticTakeReviewer:
         if completion:
             from pipeline.observation_support import assert_support_available
             try:
-                assert_support_available(self.cache_dir, video_hash)
+                history = assert_support_available(self.cache_dir, video_hash, advisory=advisory)
+                if primary_replay is None and any(s['state']=='failed' or s.get('assessment') for _,s in history):
+                    raise ValueError('历史核对缺少相同合同、评审配置与原片绑定的初审响应；未重复调用')
             except (ValueError, TypeError, KeyError) as exc:
                 raise SemanticReviewUnavailableError(str(exc)) from exc
-        client = self.client or OpenAI(
+        if getattr(config, 'SEMANTIC_REVIEW_PRESCREEN_ENABLED', False) and primary_replay is None:
+            from tools.media_prescreen import prescreen_video
+            prescreen = prescreen_video(video_path)
+            if not prescreen.passed:
+                reason = "本地 L1 视觉初筛未通过（已跳过高成本 VLM 调用）: " + "；".join(prescreen.issues)
+                required_entities_map = {
+                    str(entity): False
+                    for entity in (contract.get("required_visible_entities") or [])
+                }
+                return SemanticReview(
+                    accepted=False,
+                    required_entities_visible=required_entities_map,
+                    action_geometry_valid=False,
+                    primary_action_completed=False,
+                    observed_end_state={},
+                    failure_reason=reason,
+                )
+        client = self.client if primary_replay else self.client or OpenAI(
             api_key=config.ARK_API_KEY,
             base_url=config.ARK_BASE_URL,
             **({'max_retries': 0} if completion else {}),
         )
         duration = window['duration'] if window else get_video_duration(video_path)
-        timestamps = _sample_timestamps(duration, dense=causal_review)
         timing = action_contract.review_projection.get('action_timing')
-        if timing:
-            # 覆盖每段动作内部，尤其是很短的结果保持区；不只按全片等距抽样。
-            centers = [(item['start_seconds'] + item['end_seconds']) / 2 for item in timing['intervals']]
-            timestamps = tuple(sorted(set((*timestamps, *(round(min(duration - .05, t), 3) for t in centers)))))
-        if action_events:
-            event_times = [t for e in action_events for t in (
-                e['effect_at_seconds'], e['reaction_at_seconds'],
-                (e['reaction_at_seconds'] + e['end_seconds']) / 2)]
-            event_times.extend(t for e in action_events if e.get('flow_from_previous')
-                               for t in (e['start_seconds'] - .1, e['start_seconds'] + .1))
-            timestamps = tuple(sorted(set((*timestamps, *(round(max(0, min(duration - .05, t)), 3) for t in event_times)))))
-        if outcome_review:
-            # Uniform coverage makes gaps visible independently of the planned choreography.
-            # Bound vision payloads for longer clips; the actual gaps remain in the evidence.
-            count = min(64, max(2, int(duration * 4) + 1))
-            timestamps = tuple(round(min(duration - .05, i * duration / (count - 1)), 3)
-                               for i in range(count))
-        if window:
-            # 末端观察与续拍使用同一个仍在剪辑区间内的样本。
-            timestamps = tuple(sorted(set([*(t for t in timestamps if 0 <= t <= window['last_sample_seconds']),
-                                           window['last_sample_seconds']])))
+        timestamps = self._select_sample_timestamps(
+            duration,
+            causal_review=causal_review,
+            action_contract=action_contract,
+            action_events=action_events,
+            outcome_review=outcome_review,
+            window=window,
+        )
         required_entities = [
             str(entity) for entity in contract.get("required_visible_entities") or []
         ]
@@ -900,7 +945,7 @@ class SemanticTakeReviewer:
             midpoint = duration * 0.5
             for index, (timestamp, image) in enumerate(current_images, start=1):
                 label = (
-                    "temporal midpoint"
+                    f"sample {index} (temporal midpoint)"
                     if abs(timestamp - midpoint) <= 0.01
                     else f"sample {index}"
                 )
@@ -951,7 +996,8 @@ class SemanticTakeReviewer:
                 messages[0]['content'] = ((RESULT_INSTRUCTION.replace(LINKED_STATE_INSTRUCTION, SNAPSHOT_INSTRUCTION)
                     if completion.get('intent_policy') in ('source-goals-v1', 'goal-allocation-v1') else RESULT_INSTRUCTION)
                     + (action_contract.event_review_instruction()
-                       if action_contract.review_projection.get('event_evidence_policy') == 'functional-integrity-v1' else
+                       if (action_contract.review_projection.get('event_evidence_policy') == 'functional-integrity-v1'
+                           or (action_contract.review_projection.get('performance_policy') or {}).get('timing_observation')) else
                       ' Return action_event_evidence in event_id order. effect_visible and target_reaction_visible '
                       'require a readable cause and actual response by the named participants; scope_valid forbids '
                       'unintended affected subjects. Evasion requires avoidance without injury; deflection requires '
@@ -974,26 +1020,26 @@ class SemanticTakeReviewer:
             response_path.parent.mkdir(parents=True, exist_ok=True)
             received = []
             attempts = 1 if completion else _MAX_RESPONSE_ATTEMPTS
-            if completion:
+            if completion and primary_replay is None:
                 # 持久化调用意图：中断、拒绝、歧义或结构错误都不能在恢复时偷偷重审。
                 _atomic_write_json(unavailable_path, {
                     'video_hash': video_hash, 'contract_hash': contract_hash, 'evaluator_hash': evaluator_hash,
                     'status': 'unavailable', 'response': {}, 'response_path': str(response_path)})
             for attempt in range(1, attempts + 1):
-                response = client.chat.completions.create(
-                    model=self.model,
-                    messages=messages,
-                    temperature=0,
-                    response_format=response_format,
-                    max_completion_tokens=completion_token_budget,
-                    **structured_output_options(self.model),
-                )
-                received.append(completion_response_record(response, model=self.model))
-                _atomic_write_json(response_path, {
-                    'video_hash': video_hash, 'contract_hash': contract_hash,
-                    'evaluator_hash': evaluator_hash, 'attempts': received,
-                })
-                raw, diagnostic, refused = _completion_payload(response)
+                if primary_replay:
+                    response_path,record = primary_replay
+                    raw = record['choices'][0]['content']
+                    diagnostic,refused = '已绑定的完整原始响应',False
+                else:
+                    response = client.chat.completions.create(
+                        model=self.model, messages=messages, temperature=0,
+                        response_format=response_format,max_completion_tokens=completion_token_budget,
+                        **structured_output_options(self.model))
+                    received.append(completion_response_record(response, model=self.model))
+                    _atomic_write_json(response_path, {
+                        'video_hash': video_hash, 'contract_hash': contract_hash,
+                        'evaluator_hash': evaluator_hash, 'attempts': received})
+                    raw, diagnostic, refused = _completion_payload(response)
                 if refused:
                     raise SemanticReviewUnavailableError(
                         f"语义验收被服务端拒绝，未重试 ({diagnostic})"
@@ -1020,7 +1066,7 @@ class SemanticTakeReviewer:
                 if completion:
                     try:
                         candidate = decode_observations(candidate, completion,
-                            response_format['json_schema']['schema'], len(timestamps))
+                            response_format['json_schema']['schema'], len(timestamps), advisory=advisory)
                     except (ValueError, TypeError, KeyError) as exc:
                         uncertain = isinstance(exc, ObservationUncertaintyError)
                         _atomic_write_json(self.cache_dir / f'{video_hash}.evidence.json', {
@@ -1028,7 +1074,8 @@ class SemanticTakeReviewer:
                             'sample_timestamps': timestamps, 'media_duration': duration,
                             'status': 'unavailable',
                             'failure_kind': 'semantic_uncertainty' if uncertain else 'observation_source_invalid',
-                            **({'failure_reason': str(exc), 'unresolved_criteria': exc.keys} if uncertain else {}),
+                            'failure_reason': str(exc),
+                            **({'unresolved_criteria': exc.keys} if uncertain else {}),
                             'observation_schema': response_format['json_schema']['schema'],
                             'response': observed_candidate})
                         if uncertain:
@@ -1085,32 +1132,204 @@ class SemanticTakeReviewer:
                 parsed = candidate
                 break
         assert parsed is not None
-        if completion and (parsed.get('accepted') or (self.review_mode == 'normal'
-                and parsed.get('primary_action_completed'))):
-            try:
-                visual_args = ({'visual_evidence': combine(previous_history, sample_clip(video_path, shot,
-                    scope='current_clip', timestamps=timestamps))} if temporal_review else {})
-                checked, support_evidence = verify_support(completion, observed_candidate,
-                    client=client, model=self.model, cache_dir=self.cache_dir, video_hash=video_hash, **visual_args)
-                parsed = decode_observations(checked, completion,
-                    response_format['json_schema']['schema'], len(timestamps))
-                parsed = project_boundary_observations(parsed, applicable=boundary_review,
-                    fields=('boundary_continuity_valid', *_BOUNDARY_REVIEW_FIELDS))
-            except SupportJudgmentError as exc:
-                _atomic_write_json(self.cache_dir / f'{video_hash}.evidence.json', {
+        if (
+            completion
+            and getattr(config, 'SEMANTIC_REVIEW_VERIFY_SUPPORT', True)
+            and (parsed.get('accepted') or (self.review_mode == 'normal' and parsed.get('primary_action_completed')))
+        ):
+            parsed, support_evidence = self._run_support_verification(
+                parsed=parsed,
+                observed_candidate=observed_candidate,
+                completion=completion,
+                client=client,
+                video_path=video_path,
+                shot=shot,
+                video_hash=video_hash,
+                contract_hash=contract_hash,
+                evaluator_hash=evaluator_hash,
+                timestamps=timestamps,
+                duration=duration,
+                temporal_review=temporal_review,
+                previous_history=previous_history,
+                boundary_review=boundary_review,
+                geometry_review=geometry_review,
+                composition_measurement=composition_measurement,
+                response_format=response_format,
+                response_path=response_path,
+                unavailable_path=unavailable_path,
+                advisory=advisory,
+                replay_judgment=replay_judgment,
+            )
+        return self._finalize_parsed_review(
+            parsed=parsed,
+            shot=shot,
+            action_contract=action_contract,
+            contract=contract,
+            action_events=action_events,
+            causal_review=causal_review,
+            evidence_review=evidence_review,
+            narrative_review=narrative_review,
+            blocking_review=blocking_review,
+            composition_review=composition_review,
+            invariant_review=invariant_review,
+            geometry_review=geometry_review,
+            outcome_review=outcome_review,
+            state_handoff_review=state_handoff_review,
+            composition_measurement=composition_measurement,
+            composition_similarity=composition_similarity,
+            previous_frame_path=previous_frame_path,
+            required_entities=required_entities,
+            crop_entities=crop_entities,
+            timestamps=timestamps,
+            duration=duration,
+            cache_path=cache_path,
+            video_hash=video_hash,
+            contract_hash=contract_hash,
+            evaluator_hash=evaluator_hash,
+            evaluator=evaluator,
+            completion=completion,
+            observed_candidate=observed_candidate,
+            support_evidence=support_evidence,
+            response_format=response_format,
+        )
+
+    @staticmethod
+    def _select_sample_timestamps(
+        duration: float,
+        *,
+        causal_review: bool,
+        action_contract: CompiledActionContract,
+        action_events: list[dict] | None,
+        outcome_review: bool,
+        window: dict | None,
+    ) -> tuple[float, ...]:
+        timestamps = _sample_timestamps(duration, dense=causal_review)
+        timing = action_contract.review_projection.get('action_timing')
+        if timing:
+            # 覆盖每段动作内部，尤其是很短的结果保持区；不只按全片等距抽样。
+            centers = [(item['start_seconds'] + item['end_seconds']) / 2 for item in timing['intervals']]
+            timestamps = tuple(sorted(set((*timestamps, *(round(min(duration - .05, t), 3) for t in centers)))))
+        if action_events:
+            event_times = [t for e in action_events for t in (
+                e['effect_at_seconds'], e['reaction_at_seconds'],
+                (e['reaction_at_seconds'] + e['end_seconds']) / 2)]
+            event_times.extend(t for e in action_events if e.get('flow_from_previous')
+                               for t in (e['start_seconds'] - .1, e['start_seconds'] + .1))
+            timestamps = tuple(sorted(set((*timestamps, *(round(max(0, min(duration - .05, t)), 3) for t in event_times)))))
+        if outcome_review:
+            max_frames = max(2, int(getattr(config, 'SEMANTIC_REVIEW_MAX_FRAMES', 64)))
+            count = min(max_frames, max(2, int(duration * 4) + 1))
+            timestamps = tuple(round(min(duration - .05, i * duration / (count - 1)), 3)
+                               for i in range(count))
+        if window:
+            # 末端观察与续拍使用同一个仍在剪辑区间内的样本。
+            if window.get('duration_evidence_sampling'):
+                from pipeline.media_selection import duration_evidence_samples
+                timestamps = duration_evidence_samples(window['duration'])
+            else:
+                timestamps = tuple(sorted(set([*(t for t in timestamps if 0 <= t <= window['last_sample_seconds']),
+                                               window['last_sample_seconds']])))
+        return timestamps
+
+    def _run_support_verification(
+        self,
+        *,
+        parsed: dict[str, Any],
+        observed_candidate: Any,
+        completion: dict[str, Any],
+        client: Any,
+        video_path: str,
+        shot: dict,
+        video_hash: str,
+        contract_hash: str,
+        evaluator_hash: str,
+        timestamps: tuple[float, ...],
+        duration: float,
+        temporal_review: bool,
+        previous_history: Any,
+        boundary_review: bool,
+        geometry_review: bool,
+        composition_measurement: Any,
+        response_format: dict[str, Any],
+        response_path: Path,
+        unavailable_path: Path,
+        advisory: Any,
+        replay_judgment: bool,
+    ) -> tuple[dict[str, Any], Any]:
+        from pipeline.observation_support import SupportJudgmentError, verify_support
+        from pipeline.result_observations import decode_observations
+        from pipeline.temporal_evidence import combine, sample_clip
+        from tools.camera_measurement import composition_verdict
+
+        try:
+            visual_args = ({'visual_evidence': combine(previous_history, sample_clip(video_path, shot,
+                scope='current_clip', timestamps=timestamps))} if temporal_review else {})
+            checked, support_evidence = verify_support(completion, observed_candidate,
+                client=client, model=self.model, cache_dir=self.cache_dir, video_hash=video_hash,
+                advisory=advisory, replay_only=replay_judgment, **visual_args)
+            decoded = decode_observations(checked, completion,
+                response_format['json_schema']['schema'], len(timestamps), advisory=advisory)
+            decoded = project_boundary_observations(decoded, applicable=boundary_review,
+                fields=('boundary_continuity_valid', *_BOUNDARY_REVIEW_FIELDS))
+            return decoded, support_evidence
+        except SupportJudgmentError as exc:
+            _atomic_write_json(self.cache_dir / f'{video_hash}.evidence.json', {
+                'video_hash': video_hash, 'contract_hash': contract_hash, 'evaluator_hash': evaluator_hash,
+                'sample_timestamps': timestamps, 'media_duration': duration,
+                'status': 'unavailable', 'failure_kind': exc.code, 'failure_reason': str(exc),
+                **({'composition_measurement': composition_measurement,
+                    'independent_findings': {'composition_change_valid': composition_verdict(
+                        parsed.get('composition_change_valid'), composition_measurement)}}
+                   if geometry_review else {}),
+                'unresolved_criteria': exc.keys,
+                **({'unresolved_evidence': exc.details} if exc.details else {}), 'response': observed_candidate})
+            raise SemanticReviewUnavailableError(str(exc)) from exc
+        except (ValueError, TypeError, KeyError) as exc:
+            from pipeline.support_record import SupportFailure
+            if isinstance(exc, SupportFailure):
+                _atomic_write_json(unavailable_path, {
                     'video_hash': video_hash, 'contract_hash': contract_hash, 'evaluator_hash': evaluator_hash,
-                    'sample_timestamps': timestamps, 'media_duration': duration,
-                    'status': 'unavailable', 'failure_kind': exc.code, 'failure_reason': str(exc),
-                    **({'composition_measurement': composition_measurement,
-                        'independent_findings': {'composition_change_valid': composition_verdict(
-                            observed_candidate.get('composition_change_valid'), composition_measurement)}}
-                       if geometry_review else {}),
-                    'unresolved_criteria': exc.keys,
-                    **({'unresolved_evidence':exc.details} if exc.details else {}), 'response': observed_candidate})
-                raise SemanticReviewUnavailableError(str(exc)) from exc
-            except (ValueError, TypeError, KeyError) as exc:
-                raise SemanticReviewUnavailableError(
-                    f'观察事实与要求的核对未完成：{exc}；保留原片，不自动重试') from exc
+                    'status': 'support_failed', 'failure_kind': exc.code, 'failure_reason': str(exc),
+                    'response_path': str(response_path), 'response': observed_candidate})
+            raise SemanticReviewUnavailableError(
+                f'观察事实与要求的核对未完成：{exc}；保留原片，不自动重试') from exc
+
+    def _finalize_parsed_review(
+        self,
+        *,
+        parsed: dict[str, Any],
+        shot: dict,
+        action_contract: CompiledActionContract,
+        contract: dict[str, Any],
+        action_events: list[dict] | None,
+        causal_review: bool,
+        evidence_review: bool,
+        narrative_review: bool,
+        blocking_review: bool,
+        composition_review: bool,
+        invariant_review: bool,
+        geometry_review: bool,
+        outcome_review: bool,
+        state_handoff_review: bool,
+        composition_measurement: Any,
+        composition_similarity: float | None,
+        previous_frame_path: str | None,
+        required_entities: list[str],
+        crop_entities: list[str],
+        timestamps: tuple[float, ...],
+        duration: float,
+        cache_path: Path,
+        video_hash: str,
+        contract_hash: str,
+        evaluator_hash: str,
+        evaluator: dict[str, Any],
+        completion: dict[str, Any] | None,
+        observed_candidate: Any,
+        support_evidence: Any,
+        response_format: dict[str, Any],
+    ) -> SemanticReview:
+        from tools.camera_measurement import composition_verdict
+
         causal_evidence = None
         event_evidence = parsed.get('action_event_evidence') if action_events else None
         if action_events:
@@ -1176,7 +1395,7 @@ class SemanticTakeReviewer:
                 parsed.get('composition_change_valid'), composition_measurement)
             if composition_measurement['status'] == 'unchanged':
                 parsed['failure_reason'] = '；'.join(filter(None, [parsed.get('failure_reason'),
-                    '镜头几何证据显示取景未变，不能以人物或道具移动代替计划切镜']))
+                    _UNCHANGED_COMPOSITION_REASON]))
         elif composition_review and composition_similarity is not None:
             declared_change = str(shot.get("composition_change"))
             parsed["composition_change_valid"] = bool(
@@ -1318,11 +1537,24 @@ def _review_contract(shot: dict) -> dict[str, Any]:
     visual_invariants = compile_visual_invariants(shot)
     if visual_invariants.required:
         contract["visual_invariants"] = visual_invariants.review_projection
-    contract["narrative_carriers"] = list(compile_narrative_carriers(contract))
     if contract.get('completion_contract'):
-        from pipeline.assessment_scope import local_assessment, INSTRUCTION
-        contract['completion_contract'] = local_assessment(contract['completion_contract'])
+        from pipeline.assessment_scope import INSTRUCTION
+        from pipeline.review_schedule import shot_questions
+        contract['completion_contract'] = shot_questions(contract['completion_contract'])
+        criteria = contract['completion_contract']['criteria']
+        deferred = any('local_staging' in c for c in criteria.values())
+        if deferred or contract['completion_contract'].get('intent_policy') == 'goal-allocation-v1':
+            # 本镜目录可能只含局部目标，原始全片需求仍可能包含另一镜或剪辑后才能判断的事。
+            for field in ('production_slot', 'performance_policy'):
+                policy = contract.get(field)
+                if isinstance(policy, dict):
+                    contract[field] = {k:v for k,v in policy.items() if k != 'creative_brief'}
+        if deferred:
+            actions = '；'.join(dict.fromkeys(c['action'] for c in criteria.values() if c['kind'] == 'completion'))
+            contract['narrative_beat'] = {**contract.get('narrative_beat', {}),
+                                         'state_change': actions, 'state_after': actions}
         contract['completion_contract']['assessment_instruction'] = INSTRUCTION
+    contract["narrative_carriers"] = list(compile_narrative_carriers(contract))
     return contract
 
 
@@ -1407,7 +1639,7 @@ def _response_shape_issues(
         if not isinstance(value.get(field), bool)
     ]
     if action_contract.review_projection.get('action_events'):
-        issues.extend(action_contract.event_evidence_shape_issues(value.get('action_event_evidence')))
+        issues.extend(action_contract.event_evidence_shape_issues(value.get('action_event_evidence'), sample_count))
 
     visibility = value.get("required_entities_visible")
     if isinstance(visibility, list):
@@ -1519,7 +1751,7 @@ def _review_response_format(
     if action_contract.review_projection.get('performance_policy'):
         properties['creative_brief_valid'] = {'type': 'boolean'}
     if action_contract.review_projection.get('action_events'):
-        properties['action_event_evidence'] = action_contract.event_evidence_schema()
+        properties['action_event_evidence'] = action_contract.event_evidence_schema(sample_count)
     if causal_review:
         properties.update({
             "effect_path_valid": {"type": "boolean"},
@@ -1637,11 +1869,8 @@ def _image_content(path: Path) -> dict[str, Any]:
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    from pipeline.fs_utils import sha256_file
+    return sha256_file(path)
 
 
 def _read_cache(path: Path, *, payload_field: str = 'review') -> dict[str, Any] | None:
@@ -1655,6 +1884,5 @@ def _read_cache(path: Path, *, payload_field: str = 'review') -> dict[str, Any] 
 
 
 def _atomic_write_json(path: Path, value: dict[str, Any]) -> None:
-    temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
-    temp.replace(path)
+    from pipeline.fs_utils import atomic_write_json
+    atomic_write_json(path, value)

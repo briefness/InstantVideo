@@ -45,6 +45,8 @@ class OptionalViewServices(CapturedGoalServices):
                 entry['observed_motion'] = synthetic['observed_motion']
             if 'spatial_guidance' in synthetic:
                 entry['spatial_guidance'] = synthetic['spatial_guidance']
+            if 'motion_keys' in synthetic:
+                entry['motion_keys'] = synthetic['motion_keys']
             return completion(entry)
         return response
 
@@ -62,14 +64,20 @@ async def test_real_failure_reply_reaches_formal_export_or_real_quality_stop_wit
              *(f'planning_shot_{i:03d}_response.json' for i in range(1, 5))]
     values = [json.loads(records[n]['content']) for n in names]
     original = deepcopy((values, review, entry, observed))
-    pattern = tmp_path / 'synthetic-service-video.mp4'
     dimensions = config.SEEDANCE_OUTPUT_DIMENSIONS['480p']['16:9'].replace(':', 'x')
-    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
-        f'testsrc2=s={dimensions}:r=24:d=6.125', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6.125',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(pattern)], check=True)
-    services = OptionalViewServices([original_media, pattern, pattern, pattern], Responses(*values),
+    sources = [original_media]
+    for i in range(3):
+        pattern = tmp_path / f'synthetic-service-video-{i}.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+            f'testsrc2=s={dimensions}:r=24:d={6.125+i*7}', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6.125',
+            '-vf', f'trim=start={i*7},setpts=PTS-STARTPTS', '-c:v', 'libx264', '-preset', 'ultrafast',
+            '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(pattern)], check=True)
+        sources.append(pattern)
+    services = OptionalViewServices(sources, Responses(*values),
         verdict=review['verdict'], first_review=observed['observation_response'], entry_response=entry,
         camera_failed=camera_failed)
+    from functional_observation_cases import annotated_assembly_response
+    monkeypatch.setattr('pipeline.assembly_review.observe', annotated_assembly_response)
     for module in ('storyboard', 'planning_review', 'continuation', 'semantic_review', 'scene_binding'):
         monkeypatch.setattr(f'pipeline.{module}.OpenAI', lambda **_: services)
     monkeypatch.setattr('pipeline.generator.SeedanceAPI', lambda: services)
@@ -98,7 +106,7 @@ async def test_real_failure_reply_reaches_formal_export_or_real_quality_stop_wit
     assert [s['action_beats'] for s in services.planning[0]['storyboard']['shots']] == expected_beats
     run = Path(pipeline.workspace)
     continuation = json.loads((run / 'continuations/shot_002.json').read_text())
-    assert {k: v for k, v in continuation['plan'].items() if k not in {'observed_motion', 'spatial_guidance'}} == entry
+    assert {k: v for k, v in continuation['plan'].items() if k not in {'observed_motion', 'spatial_guidance', 'motion_keys'}} == entry
     assert continuation['plan']['spatial_guidance'] == dict.fromkeys(continuation['input']['spatial_context']['entities'])
     assert continuation['plan']['observed_motion']['sample_indices'] == [1, 9]
     assert continuation['view_decision']['mode'] == 'native_reference'

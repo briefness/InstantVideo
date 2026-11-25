@@ -50,8 +50,13 @@
         <nav id="run-list" class="run-list" aria-label="最近任务"></nav>
 
         <div class="system-status">
-          <span id="api-indicator" class="signal-dot"></span>
-          <span id="api-label">检查服务</span>
+          <div class="system-status-copy">
+            <span id="api-indicator" class="signal-dot"></span>
+            <span id="api-label">检查服务</span>
+          </div>
+          <button id="cleanup-button" class="cleanup-button" type="button" title="安全清理旧的失败工作区（跳过运行中任务）">
+            清理旧任务
+          </button>
         </div>
       </aside>
 
@@ -98,10 +103,30 @@
               <p id="run-request"></p>
             </div>
             <div class="run-actions">
+              <button id="cancel-button" class="danger-button" type="button" hidden>
+                <svg aria-hidden="true"><use href="#icon-x"></use></svg>
+                停止运行
+              </button>
+              <button id="authorize-button" class="primary-button" type="button" hidden>
+                <svg aria-hidden="true"><use href="#icon-play"></use></svg>
+                确认分镜并开始生成
+              </button>
               <button id="resume-button" class="secondary-button" type="button" hidden>
                 <svg aria-hidden="true"><use href="#icon-refresh"></use></svg>
                 继续任务
               </button>
+              <a id="contact-sheet-button" class="secondary-button" href="#" target="_blank" rel="noopener" hidden>
+                <svg aria-hidden="true"><use href="#icon-film"></use></svg>
+                锚图总览
+              </a>
+              <a id="export-fcpxml-button" class="secondary-button" href="#" download hidden>
+                <svg aria-hidden="true"><use href="#icon-download"></use></svg>
+                FCPXML
+              </a>
+              <a id="export-jianying-button" class="secondary-button" href="#" download hidden>
+                <svg aria-hidden="true"><use href="#icon-download"></use></svg>
+                剪映草稿
+              </a>
               <a id="download-button" class="primary-button" href="#" download hidden>
                 <svg aria-hidden="true"><use href="#icon-download"></use></svg>
                 下载成片
@@ -113,10 +138,15 @@
             <section class="preview-panel" aria-labelledby="preview-label">
               <div class="section-bar">
                 <h3 id="preview-label">成片预览</h3>
-                <span id="preview-kind">最终成片</span>
+                <div class="preview-bar-right">
+                  <button id="back-to-final-button" class="back-to-final-btn" type="button" hidden>返回成片</button>
+                  <span id="stream-badge" class="stream-badge" hidden>SSE 实时</span>
+                  <span id="preview-kind">最终成片</span>
+                </div>
               </div>
               <div class="video-stage" id="video-stage">
                 <video id="video-player" controls playsinline preload="metadata"></video>
+                <img id="anchor-preview-img" class="anchor-preview-img" alt="关键帧锚图预览" hidden />
                 <div id="video-placeholder" class="video-placeholder">
                   <svg aria-hidden="true"><use href="#icon-film"></use></svg>
                   <span>等待视频素材</span>
@@ -127,6 +157,7 @@
                 <div><span>分辨率</span><strong id="meta-resolution">-</strong></div>
                 <div><span>时长</span><strong id="meta-duration" class="tabular">-</strong></div>
                 <div><span>风格</span><strong id="meta-style">-</strong></div>
+                <div><span>动作组</span><strong id="meta-crew">-</strong></div>
               </div>
             </section>
 
@@ -147,6 +178,7 @@
                 <div><dt>已完成镜头</dt><dd id="shot-progress" class="tabular">0 / 0</dd></div>
                 <div><dt>付费 Take</dt><dd id="take-progress" class="tabular">0 / -</dd></div>
                 <div><dt>导出平台</dt><dd id="platforms-value">-</dd></div>
+                <div><dt>执行策略</dt><dd id="strategy-value">-</dd></div>
                 <div><dt>语义验收</dt><dd id="review-value">-</dd></div>
               </dl>
               <div id="run-error" class="error-panel" hidden>
@@ -161,13 +193,29 @@
             </aside>
           </div>
 
+          <section id="anchor-panel" class="anchor-panel" hidden>
+            <div class="section-heading">
+              <div>
+                <span class="eyebrow">Stage 1.5 Anchors</span>
+                <h3>前置关键帧锚图总览</h3>
+              </div>
+              <a id="anchor-sheet-open" class="secondary-button" href="#" target="_blank" rel="noopener">查看大图</a>
+            </div>
+            <img id="anchor-sheet-img" class="anchor-sheet-img" alt="分镜关键帧锚图总览" loading="lazy" />
+          </section>
+
           <section class="shot-section">
             <div class="section-heading">
               <div>
                 <span class="eyebrow">Storyboard</span>
                 <h3>镜头序列</h3>
               </div>
-              <span id="shot-count" class="tabular">0 个镜头</span>
+              <div class="shot-section-right">
+                <button id="save-storyboard-button" class="secondary-button" type="button" hidden>
+                  保存分镜修改
+                </button>
+                <span id="shot-count" class="tabular">0 个镜头</span>
+              </div>
             </div>
             <div id="shot-list" class="shot-list"></div>
           </section>
@@ -189,6 +237,11 @@
         </header>
 
         <div class="dialog-body">
+          <fieldset class="field full-field">
+            <legend>题材模板预设</legend>
+            <div id="preset-options" class="preset-chips"></div>
+          </fieldset>
+
           <label class="field full-field">
             <span>视频需求</span>
             <textarea name="request" rows="4" maxlength="4000" required placeholder="例如：15秒咖啡品牌广告，从咖啡豆到拿铁的过程"></textarea>
@@ -207,6 +260,15 @@
           <label class="field">
             <span>视觉风格</span>
             <select id="style-select" name="style"></select>
+          </label>
+          <label class="field">
+            <span>动作组</span>
+            <select name="crew">
+              <option value="auto">按题材自动选派</option>
+              <option value="action">动作指导</option>
+              <option value="wuxia">动作指导与武术指导</option>
+              <option value="off">关闭动作组</option>
+            </select>
           </label>
 
           <label class="field">
@@ -227,6 +289,41 @@
             </select>
             <small id="delivery-mode-help">严格：审查发现问题即停止。正常：一般质量问题保留警告后继续；核心事件、人物、因果、衔接或素材问题仍停止。两种模式均审查，不因审查失败自动追加重拍。</small>
           </label>
+
+          <label class="field">
+            <span>动作控制</span>
+            <select name="motion_control">
+              <option value="auto">自动（遵循需求）</option>
+              <option value="text_guided">文本驱动</option>
+              <option value="reference_motion">动作参考视频驱动</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span>提交策略</span>
+            <select name="take_policy">
+              <option value="completion_first">优先完成全片（保留各镜首次机会）</option>
+              <option value="single_pass">单次直出（每镜最多提交 1 次）</option>
+            </select>
+          </label>
+
+          <fieldset class="field full-field">
+            <legend>性能与一致性加速</legend>
+            <div class="checkbox-grid">
+              <label class="check-option">
+                <input id="pregen-anchors-input" type="checkbox" name="pregen_anchors" value="1" />
+                <span>Stage 1.5 前置锚图（先锁定角色与关键帧再 I2V）</span>
+              </label>
+              <label class="check-option">
+                <input id="parallel-waves-input" type="checkbox" name="parallel_waves" value="1" checked />
+                <span>DAG 波次并行生成（无依赖镜头并发提速）</span>
+              </label>
+              <label class="check-option">
+                <input id="plan-only-input" type="checkbox" name="plan_only" value="1" />
+                <span>先仅生成分镜草稿（零视频费，可编辑后授权）</span>
+              </label>
+            </div>
+          </fieldset>
 
           <fieldset class="field full-field">
             <legend>导出平台</legend>

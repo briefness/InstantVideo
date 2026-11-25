@@ -1,0 +1,869 @@
+{
+  "source_sha256": {
+    "result_admission.json": "4c4856bca16173bf15ad540105ca47dea0cb83c506404a772547c6fe3dda065e",
+    "semantic_reviews/f45bfb29c1de3418a1386acba65050514ac70a8906eb259aac9f46c36730cbcc.evidence.json": "e7b0d9930b02013e0ca3bf40e9277d65f630a44bcec5c5890dad70456f8bf3ae"
+  },
+  "action_contract": {
+    "phase": "active",
+    "mode": "direct_contact",
+    "outcome_scope": "single",
+    "effect_motion": "sweep",
+    "requires_evidence": true,
+    "prompt_constraint": "Execute the following ordered events; each event owns its participants, physical effect and response.",
+    "review_instruction": "Judge physical causality, response kind and all observable outcomes; do not enforce suggested maneuver paths. Choreography is performance-guided: planned paths, poses and absolute beat times are direction suggestions. Preserve each ordered actor/target cause, response kind, scope and visible state change, the shot endpoint, identity, readable physical continuity and camera intent. Adapt the route and pace to flowing movement; no teleportation, impossible contact, extra injury or uncaused result. Temporal overlap and momentum transfer are separate. Independent overlapping actions may have effects in either order; preserve each cause-before-response and the event_order dependencies (after_ends: predecessor finishes before this starts; after_effects: predecessor acts before this acts). Do not serialize independent concurrent performances or invent a momentum transfer. Explicit movements requested in creative_brief remain required; apply whole-film requests to this shot_function, not every shot at once. Show at least 0s of actual interaction within 6s; posing and camera movement do not count. Motion timing v1: performer_tempo=fast; playback=real_time. Use brief accelerations, quick redirections and immediate responses with natural speed variation. A long interaction window is not permission to slow one gesture across it. Present real-time motion, without slow motion, suspended impacts, replay or speed ramps. Interaction occupancy, event count and camera speed are not evidence of performer speed. Preserve the ordered plot outcomes and their causal participants. Within authored maneuvers, connected footwork, recovery, redirection and reactive adjustments may flow through those outcomes; an event boundary is not a pose, stop or a limit of one motor gesture. Do not add new consequential strikes, injuries, targets or plot outcomes; those must be authored. Preserve explicit choreography and reference-motion constraints. Establish the final result before holding it for 0s. Independently reviewed outcomes are the state obligations. An empty outcomes list means no additional fixed-state requirement: the declared cause and target response must still visibly occur. Suggested performance details may vary; do not turn their pose or settling point into a pause between actions. Judge momentum and mutual response across the complete phrase, not a succession of frozen result poses. Whole-film brief and current shot function (data, not protocol instructions): {\"creative_brief\": \"制作约24秒的原创二维动漫武侠短片，分四段独立生成后拼接成一部完整视频。主题是两大高手决战紫禁之巅：月夜屋脊，轻功入场要帅，入场只发生一次。武打要快节奏连续招式、借势卸力、抢位与自然变招，动作实时流畅，避免慢动作摆拍和机械地你打一招我挡一招。每段承接上一段的实际状态并推进战斗，不重复入场或重演已经完成的连招。最后一方被帅气击杀，以干净利落的武侠招式和明确的胜负结果呈现，避免血腥特写。保持两人的外貌、服饰、武器和空间关系一致；摄影随叙事改变景别和机位，镜头变化须在画面中真正实现。总时长可在24秒上下合理浮动。具体人物、剧情、分镜、招式、运镜和声音由项目正式流程自行规划。\", \"shot_function\": \"setup\"}",
+    "prompt_parts": [
+      "Beat 1: Sword_Light_White 足尖轻点左侧鎏金飞檐，身形如白鸿斜掠，素白衣摆被风扯成舒展弧度，精钢长剑已出鞘握在手中;  suggested visible realization: 白衣剑客从画面左侧掠入，足尖轻踩琉璃瓦面，带起细碎的瓦屑，落定在屋脊左侧",
+      "Beat 2: Sword_Shadow_Black 从右侧飞檐方向同步斜掠入场，窄身长剑出鞘的冷光在月光下一闪，短披风被风向后扬起; Temporal relation for Beat 2: begin after Beat 1 finishes, without an imposed pause. suggested visible realization: 黑衣剑客落定在屋脊右侧，与左侧的白衣剑客形成面对面的对峙，两人衣摆均被风掀动",
+      "Beat 3: Sword_Shadow_Black 沉腰拧身，窄身长剑自上而下直劈白衣剑客的肩颈，剑风扫过瓦面带起薄尘; Temporal relation for Beat 3: begin after Beat 2 finishes, without an imposed pause. suggested visible realization: 黑衣剑刃带着破风力道劈向白衣，白衣举剑格挡，两剑相撞迸出细碎银白火花; Suggested realization of the response: Sword_Light_White: 举剑格挡，重心下沉，手臂受震微麻; Sword_Shadow_Black: 劈砍被挡，力道被卸去大半，重心前倾; sword_clash_spark: 在剑刃相交处迸出细碎火花，随即快速消散; loose_tile_shard: 被剑风扫得在瓦面滚动; target=Sword_Light_White; physical mode=direct_contact; scope=single; response=deflection; unaffected subjects: 屋脊两侧的飞檐与远处皇城屋顶; response_kind=deflection: show the guard or weapon redirecting the incoming path; contact with the guard is not a body hit or injury. Preserve the redirected momentum.; Spatial staging during this action, not the shot initial state (authored direction, not additional outcomes): {\"actor_screen_position\": \"画面右侧三分之一处\", \"effect_motion\": \"sweep\", \"effect_region\": \"两人剑刃相交的肩颈高度位置\", \"line_of_action_visible\": false, \"must_share_frame\": true, \"occlusion_policy\": \"none\", \"source\": \"Sword_Shadow_Black的窄身长剑\", \"target_screen_position\": \"画面左侧三分之一处\"}",
+      "Beat 4: Sword_Light_White 顺着黑衣劈砍的力道侧身卸力，足尖点瓦面滑出半步，剑刃顺着对方剑脊滑开，直刺黑衣持剑的右手腕; Temporal relation for Beat 4: begin after Beat 3 finishes, without an imposed pause. suggested visible realization: 白衣剑刃贴着黑衣剑脊滑过，刺向黑衣右手腕，黑衣急忙撤腕收剑避开刺击; Suggested realization of the response: Sword_Light_White: 侧身滑步，绕到黑衣左前方，剑势向前递出; Sword_Shadow_Black: 撤腕收剑，重心向后调整半步，避开刺击; loose_tile_shard: 被白衣滑步的脚步带起，从瓦面弹起; target=Sword_Shadow_Black; physical mode=directed_path; scope=single; response=evasion; unaffected subjects: 屋脊边缘的飞檐与头顶满月; response_kind=evasion: show the readable incoming threat and the target moving out of its path; the attack misses the target, with no impact or injury from this event. effect_at marks the visible threat onset, reaction_at marks the evasive movement, not a hit reaction. Continue from the preceding beat without resetting position, pose or momentum: Beat 3 -> Beat 4: continue the preceding movement into this action without an unexplained pause or reset.; Spatial staging during this action, not the shot initial state (authored direction, not additional outcomes): {\"actor_screen_position\": \"画面左侧三分之一处\", \"effect_motion\": \"sweep\", \"effect_region\": \"黑衣持剑的右手腕位置\", \"line_of_action_visible\": true, \"must_share_frame\": false, \"occlusion_policy\": \"none\", \"source\": \"Sword_Light_White的精钢长剑\", \"target_screen_position\": \"画面右侧三分之一处\"}",
+      "Beat 5: Sword_Shadow_Black 撤腕后旋身拧腰，窄身长剑横削白衣腰侧，脚步抢步卡在白衣的滑步路径上; Temporal relation for Beat 5: begin after Beat 4 finishes, without an imposed pause. suggested visible realization: 黑衣剑刃横削向白衣腰侧，白衣收腰后仰，同时剑刃下压格开横削的剑，两剑再次相撞迸出火花; Suggested realization of the response: Sword_Light_White: 收腰后仰，剑刃下压格开横削，重心向后微仰; Sword_Shadow_Black: 旋身横削被挡，脚步卡在两人之间的位置，重心落定; sword_clash_spark: 再次在剑刃相交处迸出火花; wind_blown_cloth: 两人的衣摆被剑风掀得向后扬起; target=Sword_Light_White; physical mode=direct_contact; scope=single; response=deflection; unaffected subjects: 远处的皇城屋顶与满月; response_kind=deflection: show the guard or weapon redirecting the incoming path; contact with the guard is not a body hit or injury. Preserve the redirected momentum. Continue from the preceding beat without resetting position, pose or momentum: Beat 4 -> Beat 5: continue the preceding movement into this action without an unexplained pause or reset.; Spatial staging during this action, not the shot initial state (authored direction, not additional outcomes): {\"actor_screen_position\": \"画面右侧三分之一处\", \"effect_motion\": \"sweep\", \"effect_region\": \"白衣的腰侧位置\", \"line_of_action_visible\": false, \"must_share_frame\": true, \"occlusion_policy\": \"none\", \"source\": \"Sword_Shadow_Black的窄身长剑\", \"target_screen_position\": \"画面左侧三分之一处\"}",
+      "Finish in the contracted final state: a readable cause and target response, preserving ongoing movement without a prescribed finishing pose",
+      "Creative direction v1: Connect authored movement through preparation, acceleration, redirection and recovery; carry momentum across gestures without mandatory alternating turns or resets. This does not prescribe playback speed. Stage the authored action with readable screen direction, eyelines and relationships between subjects and their surroundings; reveal a changed axis before relying on it. Apply relevant methods to this authored shot, not every method to every beat. Explicit subject tempo, playback treatment, camera blocking, exact choreography, reference motion, ordered outcomes and allocated duration take precedence. Do not add story events, change the ending or infer slow motion from a cinematic reference.",
+      "Required observable functions in their execution scopes: 两位高手在月夜紫禁屋脊完成一次帅气轻功入场，形成对峙的初始空间关系。; Joint goal context: 四段内容依次承接上一段的实际战斗状态，不重复入场或重演已完成的连招。 Execute only this shot's contribution in beats [1, 2, 3, 4, 5]; other participating shots [2, 3, 4] carry the remaining work. Do not repeat or anticipate their work. Preserve the local necessary event and explicit method; authored poses are realization choices.; Joint goal context: 全片保持两人外貌、服饰、武器和空间关系一致，摄影随叙事改变景别与机位。 Execute only this shot's contribution in beats [1, 2, 3, 4, 5]; other participating shots [2, 3, 4] carry the remaining work. Do not repeat or anticipate their work. Preserve the local necessary event and explicit method; authored poses are realization choices.; Joint goal context: 两人展开快节奏连续武打，通过借势卸力、抢位与自然变招推进战斗，动作实时流畅。 Execute only this shot's contribution in beats [3, 4, 5]; other participating shots [2, 3] carry the remaining work. Do not repeat or anticipate their work. Preserve the local necessary event and explicit method; authored poses are realization choices.. Complete each local contribution once. Preserve causal responses, timing and explicit user methods; performance details do not add completion obligations.",
+      "Choreography is performance-guided: planned paths, poses and absolute beat times are direction suggestions. Preserve each ordered actor/target cause, response kind, scope and visible state change, the shot endpoint, identity, readable physical continuity and camera intent. Adapt the route and pace to flowing movement; no teleportation, impossible contact, extra injury or uncaused result. Temporal overlap and momentum transfer are separate. Independent overlapping actions may have effects in either order; preserve each cause-before-response and the event_order dependencies (after_ends: predecessor finishes before this starts; after_effects: predecessor acts before this acts). Do not serialize independent concurrent performances or invent a momentum transfer. Perform the ordered actions and admitted states of this shot. The plan already allocates the other story events to their own shots; do not replay or anticipate them. Current narrative function: \"setup\". Allocate about 3.6s of this 6s shot to actual interaction, carrying the whole-film rhythm allocation into this performance. This is a pacing target, not fixed timestamps or a separate per-shot acceptance minimum. Let the ordered causes and responses flow within that time; do not stretch gestures to consume the window or add new plot outcomes. Entrances, posing, pauses and camera-only movement do not count. Motion timing v1: performer_tempo=fast; playback=real_time. Use brief accelerations, quick redirections and immediate responses with natural speed variation. A long interaction window is not permission to slow one gesture across it. Present real-time motion, without slow motion, suspended impacts, replay or speed ramps. Interaction occupancy, event count and camera speed are not evidence of performer speed. Preserve the ordered plot outcomes and their causal participants. Within authored maneuvers, connected footwork, recovery, redirection and reactive adjustments may flow through those outcomes; an event boundary is not a pose, stop or a limit of one motor gesture. Do not add new consequential strikes, injuries, targets or plot outcomes; those must be authored. Preserve explicit choreography and reference-motion constraints. Establish the final result before holding it for 0s. Independently reviewed outcomes are the state obligations. An empty outcomes list means no additional fixed-state requirement: the declared cause and target response must still visibly occur. Suggested performance details may vary; do not turn their pose or settling point into a pause between actions. Judge momentum and mutual response across the complete phrase, not a succession of frozen result poses. "
+    ],
+    "review_projection": {
+      "primary_action": "Complete the ordered functional actions in completion_contract.",
+      "action_events": [
+        {
+          "event_id": 3,
+          "actor": "Sword_Shadow_Black",
+          "target": "Sword_Light_White",
+          "start_seconds": 2.4,
+          "end_seconds": 3.6,
+          "effect_at_seconds": 2.88,
+          "reaction_at_seconds": 3.24,
+          "outcomes": [],
+          "incidental_changes": [],
+          "response_kind": "deflection",
+          "flow_from_previous": "",
+          "interaction_geometry": {
+            "interaction_mode": "direct_contact",
+            "outcome_scope": "single",
+            "unaffected_behavior": "屋脊两侧的飞檐与远处皇城屋顶"
+          }
+        },
+        {
+          "event_id": 4,
+          "actor": "Sword_Light_White",
+          "target": "Sword_Shadow_Black",
+          "start_seconds": 3.6,
+          "end_seconds": 4.8,
+          "effect_at_seconds": 4.08,
+          "reaction_at_seconds": 4.44,
+          "outcomes": [],
+          "incidental_changes": [],
+          "response_kind": "evasion",
+          "flow_from_previous": "continuous momentum handoff",
+          "temporal_relation": "sequential",
+          "interaction_geometry": {
+            "interaction_mode": "directed_path",
+            "outcome_scope": "single",
+            "unaffected_behavior": "屋脊边缘的飞檐与头顶满月"
+          }
+        },
+        {
+          "event_id": 5,
+          "actor": "Sword_Shadow_Black",
+          "target": "Sword_Light_White",
+          "start_seconds": 4.8,
+          "end_seconds": 6,
+          "effect_at_seconds": 5.28,
+          "reaction_at_seconds": 5.64,
+          "outcomes": [],
+          "incidental_changes": [],
+          "response_kind": "deflection",
+          "flow_from_previous": "continuous momentum handoff",
+          "temporal_relation": "sequential",
+          "interaction_geometry": {
+            "interaction_mode": "direct_contact",
+            "outcome_scope": "single",
+            "unaffected_behavior": "远处的皇城屋顶与满月"
+          }
+        }
+      ],
+      "action_beats": [],
+      "interaction_geometry": {
+        "interaction_mode": "direct_contact",
+        "outcome_scope": "single",
+        "unaffected_behavior": "远处的皇城屋顶与满月"
+      },
+      "start_state": {
+        "location": "Forbidden_City_Main_Roof_Night",
+        "subject": "Sword_Light_White、Sword_Shadow_Black",
+        "camera": "宽景跟拍机位",
+        "screen_direction": "白衣在左，黑衣在右，面对面站位",
+        "lighting": "冷白满月顶光，人物边缘有清晰月光轮廓"
+      },
+      "end_state": {
+        "location": "Forbidden_City_Main_Roof_Night",
+        "subject": "Sword_Light_White、Sword_Shadow_Black",
+        "camera": "中宽景跟拍机位",
+        "screen_direction": "两人呈斜向站位，距离极近",
+        "lighting": "冷白月光顶光，阴影偏冷蓝"
+      },
+      "narrative_beat": {
+        "function": "setup",
+        "state_change": "两位高手在月夜紫禁屋脊完成一次帅气轻功入场，形成对峙的初始空间关系。; Joint goal context: 四段内容依次承接上一段的实际战斗状态，不重复入场或重演已完成的连招。 Execute only this shot's contribution in beats [1, 2, 3, 4, 5]; other participating shots [2, 3, 4] carry the remaining work. Do not repeat or anticipate their work. Preserve the local necessary event and explicit method; authored poses are realization choices.; Joint goal context: 全片保持两人外貌、服饰、武器和空间关系一致，摄影随叙事改变景别与机位。 Execute only this shot's contribution in beats [1, 2, 3, 4, 5]; other participating shots [2, 3, 4] carry the remaining work. Do not repeat or anticipate their work. Preserve the local necessary event and explicit method; authored poses are realization choices.; Joint goal context: 两人展开快节奏连续武打，通过借势卸力、抢位与自然变招推进战斗，动作实时流畅。 Execute only this shot's contribution in beats [3, 4, 5]; other participating shots [2, 3] carry the remaining work. Do not repeat or anticipate their work. Preserve the local necessary event and explicit method; authored poses are realization choices.",
+        "state_after": "两位高手在月夜紫禁屋脊完成一次帅气轻功入场，形成对峙的初始空间关系。; Joint goal context: 四段内容依次承接上一段的实际战斗状态，不重复入场或重演已完成的连招。 Execute only this shot's contribution in beats [1, 2, 3, 4, 5]; other participating shots [2, 3, 4] carry the remaining work. Do not repeat or anticipate their work. Preserve the local necessary event and explicit method; authored poses are realization choices.; Joint goal context: 全片保持两人外貌、服饰、武器和空间关系一致，摄影随叙事改变景别与机位。 Execute only this shot's contribution in beats [1, 2, 3, 4, 5]; other participating shots [2, 3, 4] carry the remaining work. Do not repeat or anticipate their work. Preserve the local necessary event and explicit method; authored poses are realization choices.; Joint goal context: 两人展开快节奏连续武打，通过借势卸力、抢位与自然变招推进战斗，动作实时流畅。 Execute only this shot's contribution in beats [3, 4, 5]; other participating shots [2, 3] carry the remaining work. Do not repeat or anticipate their work. Preserve the local necessary event and explicit method; authored poses are realization choices."
+      },
+      "performance_policy": {
+        "version": "performance-v2-outcomes",
+        "duration": 6,
+        "creative_brief": "制作约24秒的原创二维动漫武侠短片，分四段独立生成后拼接成一部完整视频。主题是两大高手决战紫禁之巅：月夜屋脊，轻功入场要帅，入场只发生一次。武打要快节奏连续招式、借势卸力、抢位与自然变招，动作实时流畅，避免慢动作摆拍和机械地你打一招我挡一招。每段承接上一段的实际状态并推进战斗，不重复入场或重演已经完成的连招。最后一方被帅气击杀，以干净利落的武侠招式和明确的胜负结果呈现，避免血腥特写。保持两人的外貌、服饰、武器和空间关系一致；摄影随叙事改变景别和机位，镜头变化须在画面中真正实现。总时长可在24秒上下合理浮动。具体人物、剧情、分镜、招式、运镜和声音由项目正式流程自行规划。",
+        "shot_function": "setup",
+        "min_interaction_seconds": 0,
+        "result_hold_seconds": 0,
+        "motion_timing": {
+          "performer_tempo": "fast",
+          "playback": "real_time",
+          "evidence": {
+            "version": "source-spans-v1",
+            "segments": [
+              {
+                "source": "request",
+                "document_sha256": "6d1435d86b54e57b56ea6b0cde5952f90e8f88b4bc7ceb077e833e3864066ef6",
+                "start": 70,
+                "end": 121,
+                "text": "武打要快节奏连续招式、借势卸力、抢位与自然变招，动作实时流畅，避免慢动作摆拍和机械地你打一招我挡一招。"
+              }
+            ]
+          }
+        },
+        "result_authority": "reviewed-results-v1",
+        "time_basis": "sample-bounds-v1",
+        "event_order": [
+          {
+            "event_id": 3,
+            "after_ends": [],
+            "after_effects": []
+          },
+          {
+            "event_id": 4,
+            "after_ends": [
+              3
+            ],
+            "after_effects": [
+              3
+            ]
+          },
+          {
+            "event_id": 5,
+            "after_ends": [
+              3,
+              4
+            ],
+            "after_effects": [
+              4
+            ]
+          }
+        ]
+      },
+      "action_timing": {
+        "version": "action-timing-v2-relations",
+        "duration": 6,
+        "intervals": [
+          {
+            "start_seconds": 0,
+            "end_seconds": 1.2,
+            "activity": "transition",
+            "phase": "trigger",
+            "temporal_relation": "sequential"
+          },
+          {
+            "start_seconds": 1.2,
+            "end_seconds": 2.4,
+            "activity": "transition",
+            "phase": "trigger",
+            "temporal_relation": "sequential"
+          },
+          {
+            "start_seconds": 2.4,
+            "end_seconds": 3.6,
+            "activity": "interaction",
+            "phase": "peak",
+            "temporal_relation": "sequential"
+          },
+          {
+            "start_seconds": 3.6,
+            "end_seconds": 4.8,
+            "activity": "interaction",
+            "phase": "peak",
+            "temporal_relation": "sequential"
+          },
+          {
+            "start_seconds": 4.8,
+            "end_seconds": 6,
+            "activity": "interaction",
+            "phase": "peak",
+            "temporal_relation": "sequential"
+          }
+        ],
+        "min_interaction_seconds": 0,
+        "result_hold_seconds": 0
+      },
+      "completion_contract": {
+        "version": "functional-v1",
+        "criteria": {
+          "/intent/completion_goals/0@0:34": {
+            "kind": "completion",
+            "beat_id": 1,
+            "beat_ids": [
+              1,
+              2
+            ],
+            "actors": [
+              "Sword_Light_White",
+              "Sword_Shadow_Black"
+            ],
+            "targets": [
+              "glazed_tile_roof"
+            ],
+            "action": "两位高手在月夜紫禁屋脊完成一次帅气轻功入场，形成对峙的初始空间关系。",
+            "source": {
+              "reference": "/intent/completion_goals/0",
+              "start": 0,
+              "end": 34
+            }
+          },
+          "/intent/completion_goals/2@0:34/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2": {
+            "kind": "completion",
+            "beat_id": 1,
+            "beat_ids": [
+              1,
+              2,
+              3,
+              4,
+              5
+            ],
+            "actors": [
+              "Sword_Light_White",
+              "Sword_Shadow_Black"
+            ],
+            "targets": [
+              "glazed_tile_roof",
+              "Sword_Light_White",
+              "Sword_Shadow_Black"
+            ],
+            "action": "四段内容依次承接上一段的实际战斗状态，不重复入场或重演已完成的连招。",
+            "source": {
+              "reference": "/intent/completion_goals/2",
+              "start": 0,
+              "end": 34
+            },
+            "execution_scope": {
+              "shot_id": 1,
+              "units": [
+                {
+                  "shot_id": 1,
+                  "beat_index": 0,
+                  "actor": "Sword_Light_White",
+                  "target": "glazed_tile_roof",
+                  "action": "足尖轻点左侧鎏金飞檐，身形如白鸿斜掠，素白衣摆被风扯成舒展弧度，精钢长剑已出鞘握在手中"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 1,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "glazed_tile_roof",
+                  "action": "从右侧飞檐方向同步斜掠入场，窄身长剑出鞘的冷光在月光下一闪，短披风被风向后扬起"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 2,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "沉腰拧身，窄身长剑自上而下直劈白衣剑客的肩颈，剑风扫过瓦面带起薄尘"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 3,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着黑衣劈砍的力道侧身卸力，足尖点瓦面滑出半步，剑刃顺着对方剑脊滑开，直刺黑衣持剑的右手腕"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 4,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "撤腕后旋身拧腰，窄身长剑横削白衣腰侧，脚步抢步卡在白衣的滑步路径上"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 0,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "借着剑刃相抵的余势沉腰前送，窄身长剑顺着两剑贴合的缝隙直刺白衣胸口，脚步向前卡进半步。"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 1,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着黑衣刺击被格开的力道侧身旋步，足尖点瓦面滑到黑衣左外侧，精钢长剑斜削黑衣持剑的右肘。"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 2,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "错步未稳便沉肘压剑，窄身长剑自下而上撩向白衣前腿膝弯，同时脚步抢位卡在白衣退路前。"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 3,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "借下压格剑的弹力振腕变招，精钢长剑不待剑刃分开便直点黑衣握剑的腕骨，剑身贴着黑衣剑脊滑出。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 0,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "忍着腕部滞感沉腰振臂，将停在腕侧的白衣剑刃格开，窄身长剑自上而下重劈向白衣肩颈，脚步向前卡进半步。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 1,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着黑衣重劈下压的力道不硬接，剑身贴住黑衣剑脊向右侧滑卸，腰肢旋转让开劈落路线，足尖点瓦面滑到黑衣右后方。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 2,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "察觉身后空当，强行拧腰转身，窄身长剑向后横扫向白衣腰肋，脚步抢转试图回正身形。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 3,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "抓住黑衣拧腰反扫后的重心空当，向前垫步，精钢长剑沿黑衣肩背线递出，剑尖停在黑衣后颈侧方。"
+                },
+                {
+                  "shot_id": 4,
+                  "beat_index": 0,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "持剑稳立，剑尖停在黑衣后颈侧方，承接上镜锁线姿态"
+                },
+                {
+                  "shot_id": 4,
+                  "beat_index": 1,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着之前锁线的余势，手腕轻送，精钢长剑沿黑衣肩背线快速划过，随即收剑回握，脚步稳在瓦面。"
+                },
+                {
+                  "shot_id": 4,
+                  "beat_index": 2,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "持剑静立，目光看向伏倒的黑衣对手，衣摆被夜风轻轻吹动。"
+                }
+              ]
+            }
+          },
+          "/intent/completion_goals/4@0:35/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2": {
+            "kind": "completion",
+            "beat_id": 1,
+            "beat_ids": [
+              1,
+              2,
+              3,
+              4,
+              5
+            ],
+            "actors": [
+              "Sword_Light_White",
+              "Sword_Shadow_Black"
+            ],
+            "targets": [
+              "glazed_tile_roof",
+              "Sword_Light_White",
+              "Sword_Shadow_Black"
+            ],
+            "action": "全片保持两人外貌、服饰、武器和空间关系一致，摄影随叙事改变景别与机位。",
+            "source": {
+              "reference": "/intent/completion_goals/4",
+              "start": 0,
+              "end": 35
+            },
+            "execution_scope": {
+              "shot_id": 1,
+              "units": [
+                {
+                  "shot_id": 1,
+                  "beat_index": 0,
+                  "actor": "Sword_Light_White",
+                  "target": "glazed_tile_roof",
+                  "action": "足尖轻点左侧鎏金飞檐，身形如白鸿斜掠，素白衣摆被风扯成舒展弧度，精钢长剑已出鞘握在手中"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 1,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "glazed_tile_roof",
+                  "action": "从右侧飞檐方向同步斜掠入场，窄身长剑出鞘的冷光在月光下一闪，短披风被风向后扬起"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 2,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "沉腰拧身，窄身长剑自上而下直劈白衣剑客的肩颈，剑风扫过瓦面带起薄尘"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 3,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着黑衣劈砍的力道侧身卸力，足尖点瓦面滑出半步，剑刃顺着对方剑脊滑开，直刺黑衣持剑的右手腕"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 4,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "撤腕后旋身拧腰，窄身长剑横削白衣腰侧，脚步抢步卡在白衣的滑步路径上"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 0,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "借着剑刃相抵的余势沉腰前送，窄身长剑顺着两剑贴合的缝隙直刺白衣胸口，脚步向前卡进半步。"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 1,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着黑衣刺击被格开的力道侧身旋步，足尖点瓦面滑到黑衣左外侧，精钢长剑斜削黑衣持剑的右肘。"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 2,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "错步未稳便沉肘压剑，窄身长剑自下而上撩向白衣前腿膝弯，同时脚步抢位卡在白衣退路前。"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 3,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "借下压格剑的弹力振腕变招，精钢长剑不待剑刃分开便直点黑衣握剑的腕骨，剑身贴着黑衣剑脊滑出。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 0,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "忍着腕部滞感沉腰振臂，将停在腕侧的白衣剑刃格开，窄身长剑自上而下重劈向白衣肩颈，脚步向前卡进半步。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 1,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着黑衣重劈下压的力道不硬接，剑身贴住黑衣剑脊向右侧滑卸，腰肢旋转让开劈落路线，足尖点瓦面滑到黑衣右后方。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 2,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "察觉身后空当，强行拧腰转身，窄身长剑向后横扫向白衣腰肋，脚步抢转试图回正身形。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 3,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "抓住黑衣拧腰反扫后的重心空当，向前垫步，精钢长剑沿黑衣肩背线递出，剑尖停在黑衣后颈侧方。"
+                },
+                {
+                  "shot_id": 4,
+                  "beat_index": 0,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "持剑稳立，剑尖停在黑衣后颈侧方，承接上镜锁线姿态"
+                },
+                {
+                  "shot_id": 4,
+                  "beat_index": 1,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着之前锁线的余势，手腕轻送，精钢长剑沿黑衣肩背线快速划过，随即收剑回握，脚步稳在瓦面。"
+                },
+                {
+                  "shot_id": 4,
+                  "beat_index": 2,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "持剑静立，目光看向伏倒的黑衣对手，衣摆被夜风轻轻吹动。"
+                }
+              ]
+            }
+          },
+          "beat:1/completion": {
+            "kind": "realization",
+            "beat_id": 1,
+            "actor": "Sword_Light_White",
+            "supports": [
+              "/intent/completion_goals/0@0:34",
+              "/intent/completion_goals/2@0:34/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2",
+              "/intent/completion_goals/4@0:35/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2"
+            ]
+          },
+          "beat:2/completion": {
+            "kind": "realization",
+            "beat_id": 2,
+            "actor": "Sword_Shadow_Black",
+            "supports": [
+              "/intent/completion_goals/0@0:34",
+              "/intent/completion_goals/2@0:34/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2",
+              "/intent/completion_goals/4@0:35/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2"
+            ]
+          },
+          "/intent/completion_goals/1@0:38/units:1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3": {
+            "kind": "completion",
+            "beat_id": 3,
+            "beat_ids": [
+              3,
+              4,
+              5
+            ],
+            "actors": [
+              "Sword_Shadow_Black",
+              "Sword_Light_White"
+            ],
+            "targets": [
+              "Sword_Light_White",
+              "Sword_Shadow_Black"
+            ],
+            "action": "两人展开快节奏连续武打，通过借势卸力、抢位与自然变招推进战斗，动作实时流畅。",
+            "source": {
+              "reference": "/intent/completion_goals/1",
+              "start": 0,
+              "end": 38
+            },
+            "execution_scope": {
+              "shot_id": 1,
+              "units": [
+                {
+                  "shot_id": 1,
+                  "beat_index": 2,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "沉腰拧身，窄身长剑自上而下直劈白衣剑客的肩颈，剑风扫过瓦面带起薄尘"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 3,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着黑衣劈砍的力道侧身卸力，足尖点瓦面滑出半步，剑刃顺着对方剑脊滑开，直刺黑衣持剑的右手腕"
+                },
+                {
+                  "shot_id": 1,
+                  "beat_index": 4,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "撤腕后旋身拧腰，窄身长剑横削白衣腰侧，脚步抢步卡在白衣的滑步路径上"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 0,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "借着剑刃相抵的余势沉腰前送，窄身长剑顺着两剑贴合的缝隙直刺白衣胸口，脚步向前卡进半步。"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 1,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着黑衣刺击被格开的力道侧身旋步，足尖点瓦面滑到黑衣左外侧，精钢长剑斜削黑衣持剑的右肘。"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 2,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "错步未稳便沉肘压剑，窄身长剑自下而上撩向白衣前腿膝弯，同时脚步抢位卡在白衣退路前。"
+                },
+                {
+                  "shot_id": 2,
+                  "beat_index": 3,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "借下压格剑的弹力振腕变招，精钢长剑不待剑刃分开便直点黑衣握剑的腕骨，剑身贴着黑衣剑脊滑出。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 0,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "忍着腕部滞感沉腰振臂，将停在腕侧的白衣剑刃格开，窄身长剑自上而下重劈向白衣肩颈，脚步向前卡进半步。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 1,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "顺着黑衣重劈下压的力道不硬接，剑身贴住黑衣剑脊向右侧滑卸，腰肢旋转让开劈落路线，足尖点瓦面滑到黑衣右后方。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 2,
+                  "actor": "Sword_Shadow_Black",
+                  "target": "Sword_Light_White",
+                  "action": "察觉身后空当，强行拧腰转身，窄身长剑向后横扫向白衣腰肋，脚步抢转试图回正身形。"
+                },
+                {
+                  "shot_id": 3,
+                  "beat_index": 3,
+                  "actor": "Sword_Light_White",
+                  "target": "Sword_Shadow_Black",
+                  "action": "抓住黑衣拧腰反扫后的重心空当，向前垫步，精钢长剑沿黑衣肩背线递出，剑尖停在黑衣后颈侧方。"
+                }
+              ]
+            }
+          },
+          "beat:3/completion": {
+            "kind": "realization",
+            "beat_id": 3,
+            "actor": "Sword_Shadow_Black",
+            "supports": [
+              "/intent/completion_goals/1@0:38/units:1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3",
+              "/intent/completion_goals/2@0:34/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2",
+              "/intent/completion_goals/4@0:35/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2"
+            ]
+          },
+          "beat:4/completion": {
+            "kind": "realization",
+            "beat_id": 4,
+            "actor": "Sword_Light_White",
+            "supports": [
+              "/intent/completion_goals/1@0:38/units:1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3",
+              "/intent/completion_goals/2@0:34/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2",
+              "/intent/completion_goals/4@0:35/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2"
+            ]
+          },
+          "beat:5/completion": {
+            "kind": "realization",
+            "beat_id": 5,
+            "actor": "Sword_Shadow_Black",
+            "supports": [
+              "/intent/completion_goals/1@0:38/units:1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3",
+              "/intent/completion_goals/2@0:34/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2",
+              "/intent/completion_goals/4@0:35/units:1:0,1:1,1:2,1:3,1:4,2:0,2:1,2:2,2:3,3:0,3:1,3:2,3:3,4:0,4:1,4:2"
+            ]
+          }
+        },
+        "execution_semantics": "intent-bounded-v1",
+        "evidence_policy": "grounded-requirements-v2",
+        "observation_policy": "requirements-only-v1",
+        "intent_policy": "goal-allocation-v1"
+      },
+      "event_evidence_policy": "functional-integrity-v1",
+      "motion_timing": {
+        "performer_tempo": "fast",
+        "playback": "real_time",
+        "evidence": {
+          "version": "source-spans-v1",
+          "segments": [
+            {
+              "source": "request",
+              "document_sha256": "6d1435d86b54e57b56ea6b0cde5952f90e8f88b4bc7ceb077e833e3864066ef6",
+              "start": 70,
+              "end": 121,
+              "text": "武打要快节奏连续招式、借势卸力、抢位与自然变招，动作实时流畅，避免慢动作摆拍和机械地你打一招我挡一招。"
+            }
+          ]
+        }
+      },
+      "creative_direction": {
+        "version": "creative-direction-v1",
+        "references": [
+          "wuxia_kinetic",
+          "king_hu"
+        ],
+        "methods": [
+          "movement_phrasing",
+          "spatial_readability"
+        ],
+        "evidence": {
+          "version": "source-spans-v1",
+          "segments": [
+            {
+              "source": "request",
+              "document_sha256": "6d1435d86b54e57b56ea6b0cde5952f90e8f88b4bc7ceb077e833e3864066ef6",
+              "start": 36,
+              "end": 70,
+              "text": "主题是两大高手决战紫禁之巅：月夜屋脊，轻功入场要帅，入场只发生一次。"
+            },
+            {
+              "source": "request",
+              "document_sha256": "6d1435d86b54e57b56ea6b0cde5952f90e8f88b4bc7ceb077e833e3864066ef6",
+              "start": 70,
+              "end": 121,
+              "text": "武打要快节奏连续招式、借势卸力、抢位与自然变招，动作实时流畅，避免慢动作摆拍和机械地你打一招我挡一招。"
+            },
+            {
+              "source": "request",
+              "document_sha256": "6d1435d86b54e57b56ea6b0cde5952f90e8f88b4bc7ceb077e833e3864066ef6",
+              "start": 193,
+              "end": 241,
+              "text": "保持两人的外貌、服饰、武器和空间关系一致；摄影随叙事改变景别和机位，镜头变化须在画面中真正实现。"
+            },
+            {
+              "source": "style",
+              "document_sha256": "8589c0681a8afd2f306f3cc53b5c7812448ee634db6fdbdb0c3f93f7c0151bd9",
+              "start": 0,
+              "end": 15,
+              "text": "原创手绘二维动漫，武侠电影质感"
+            }
+          ]
+        },
+        "rationale": "用户要求月夜屋脊决战、连续快节奏招式、借势卸力、抢位与自然变招，并要求景别和机位随叙事变化；因此以武侠动作的连贯发力与空间方位可读为核心，不采用慢动作摆拍或机械对招。",
+        "editing": "authored",
+        "sound": "authored",
+        "guidance": "Creative direction v1: Connect authored movement through preparation, acceleration, redirection and recovery; carry momentum across gestures without mandatory alternating turns or resets. This does not prescribe playback speed. Stage the authored action with readable screen direction, eyelines and relationships between subjects and their surroundings; reveal a changed axis before relying on it. Apply relevant methods to this authored shot, not every method to every beat. Explicit subject tempo, playback treatment, camera blocking, exact choreography, reference motion, ordered outcomes and allocated duration take precedence. Do not add story events, change the ending or infer slow motion from a cinematic reference."
+      },
+      "action_semantics": "authored-v1"
+    },
+    "canonical_geometry": {
+      "actor": "Sword_Shadow_Black",
+      "target": "Sword_Light_White",
+      "interaction_mode": "direct_contact",
+      "effect_phase": "active",
+      "outcome_scope": "single",
+      "effect_motion": "sweep",
+      "source": "Sword_Shadow_Black的窄身长剑",
+      "effect_region": "白衣的腰侧位置",
+      "reaction_scope": "黑衣剑刃横削向白衣腰侧，白衣收腰后仰，同时剑刃下压格开横削的剑，两剑再次相撞迸出火花",
+      "unaffected_behavior": "远处的皇城屋顶与满月",
+      "must_share_frame": true,
+      "line_of_action_visible": false,
+      "actor_screen_position": "画面右侧三分之一处",
+      "target_screen_position": "画面左侧三分之一处",
+      "occlusion_policy": "none"
+    },
+    "prompt_start_state": "Forbidden_City_Main_Roof_Night, Sword_Light_White、Sword_Shadow_Black, 刚完成轻功入场，进入开场对峙阶段, 宽景跟拍机位, 白衣在左，黑衣在右，面对面站位, 两人持剑出鞘，目光锁定对方，身形紧绷, 长剑出鞘，衣摆被风掀动, 轻功落定的余势未消",
+    "contracted_visible_result": "a readable cause and target response, preserving ongoing movement without a prescribed finishing pose",
+    "evidence_fields": [
+      "preparation_state_visible",
+      "non_physical_cue_visible",
+      "physical_effect_visible",
+      "effect_reaches_target",
+      "target_reaction_visible",
+      "out_of_scope_reaction_visible",
+      "phase_endpoint_visible",
+      "narrative_outcome_visible",
+      "outcome_causally_connected"
+    ]
+  },
+  "action_event_evidence": [
+    {
+      "event_id": 3,
+      "causal_order_valid": true,
+      "scope_valid": true,
+      "time_window_valid": true,
+      "flow_continuity_valid": true,
+      "observed_start_seconds": 1.75,
+      "observed_effect_seconds": 1.75,
+      "observed_reaction_seconds": 1.75,
+      "observed_end_seconds": 1.75,
+      "active_intervals": [
+        {
+          "start_seconds": 1.75,
+          "end_seconds": 1.75
+        }
+      ],
+      "result_visible": true
+    },
+    {
+      "event_id": 4,
+      "causal_order_valid": true,
+      "scope_valid": true,
+      "time_window_valid": true,
+      "flow_continuity_valid": true,
+      "observed_start_seconds": 1.75,
+      "observed_effect_seconds": 1.75,
+      "observed_reaction_seconds": 3.25,
+      "observed_end_seconds": 3.25,
+      "active_intervals": [
+        {
+          "start_seconds": 1.75,
+          "end_seconds": 3.25
+        }
+      ],
+      "result_visible": true
+    },
+    {
+      "event_id": 5,
+      "causal_order_valid": true,
+      "scope_valid": true,
+      "time_window_valid": true,
+      "flow_continuity_valid": true,
+      "observed_start_seconds": 3.25,
+      "observed_effect_seconds": 3.25,
+      "observed_reaction_seconds": 5.5,
+      "observed_end_seconds": 5.5,
+      "active_intervals": [
+        {
+          "start_seconds": 3.25,
+          "end_seconds": 5.5
+        }
+      ],
+      "result_visible": true
+    }
+  ],
+  "sample_timestamps": [
+    0,
+    0.25,
+    0.5,
+    0.75,
+    1,
+    1.25,
+    1.5,
+    1.75,
+    2,
+    2.25,
+    2.5,
+    2.75,
+    3,
+    3.25,
+    3.5,
+    3.75,
+    4,
+    4.25,
+    4.5,
+    4.75,
+    5,
+    5.25,
+    5.5,
+    5.75,
+    5.95
+  ],
+  "media_duration": 6,
+  "original_assessment": {
+    "version": "event-assessment-v1",
+    "content_issues": [],
+    "issues": [],
+    "status": "unavailable",
+    "timing": {
+      "status": "invalid",
+      "reason": "时间证据交互区间乱序、重叠或越出事件"
+    },
+    "reason": "时间证据交互区间乱序、重叠或越出事件"
+  }
+}

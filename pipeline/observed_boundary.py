@@ -59,6 +59,13 @@ def assessment_criteria(shot: dict) -> dict:
                  'the current opening separately, then any visible transition into the local action. '
                  'A different incidental gaze or resting pose is not a violation; invented progress '
                  'or reversed physical results are. Do not infer the opening from the current ending.'}}
+    cut = (shot.get('successor_previs') or {}).get('score',{}).get('cut_handoff')
+    if cut and cut['subjects']:
+        if cut['source_sha256']!=bound['source_sha256']:
+            raise ValueError('跨镜观察与预演起点来源不一致')
+        result['boundary/physical_progress']['cut_subjects'] = sorted(cut['subjects'])
+        if cut.get('level_references'):
+            result['boundary/physical_progress']['level_references'] = deepcopy(cut['level_references'])
     if shot.get('continuity_from_previous') == 'intentional_cut' and shot.get('composition_change') in {'medium', 'large'}:
         result['boundary/camera_change'] = {**common, 'domain': 'camera', 'camera': deepcopy(shot['camera']),
             'state': 'The intentional cut realizes the current camera plan with a readable framing or '

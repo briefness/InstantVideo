@@ -1,5 +1,39 @@
 # Seedance Video Pipeline
 
+Newly compiled flexible outcome shots declare `timing_observation=sample-indices-v1`.
+Review schemas bind timing to 1-based supplied sample indices, with inclusive
+activity runs; a one-frame witness is a point, not a positive-duration interval.
+Request instructions, decode-time source/range validation and the shared shot/film
+measurement use this contract. Legacy `sample-bounds-v1` records are interpreted
+read-only: coincident activity endpoints are point witnesses only when grounded
+in an actual supplied sample. Exact-duration legacy contracts still reject zero
+intervals. Measurements retain conservative temporal bounds and union occupancy;
+clipping cannot count a later result as a completed hold. Modes share facts and
+retain the existing strict/normal delivery policy. Malformed evidence is blocked
+before support verification; diagnostic records retain the cause and raw response.
+The v30 evaluator prevents stale cached verdict reuse. No new model, upload or
+video calls were made; this fixes evidence semantics, not demonstrated video quality.
+See docs/validation/sampled-timing-20261118.md.
+
+New workspaces freeze `identity-observations-v1`: immutable canonical identity
+anchors remain review inputs; generation selects the latest clear identity crop
+from an admitted take. Existing review requests collect known-character boxes
+as well as new ones, without adding model calls. Accepted-record replay rebuilds
+selection on resume; missing boxes retain the last reliable source, rejected
+takes never advance it, and corrupt selected media fail closed. Old submitted
+workspaces without a marker freeze `canonical-v1` instead of changing inputs.
+Original-video receipts, all logical identity roles and Fast remain intact.
+
+Replay evidence compares the actual submitted reference sources, not only the
+adjacent clip. `dynamic-prefix-reuse-v2` requires multiple matched spatial-motion
+transitions rather than a fixed two-second prefix; exposure-only changes and
+static frames do not qualify. The 20261117_191039 third clip copies 1.75 seconds
+from the first reference; the new offline formal review rejects it in both modes
+before calling a model. This repairs a concrete input/history and evidence-scope
+defect, not the provider's ability to obey choreography. Director/style methods
+were present in all four requests; complex multi-shot skeletal control remains
+unsupported. See `docs/validation/continuity-input-control-20261118.md`.
+
 New allocated continuation requests use `source-catalog-v1`: unique authored
 units and ordered scopes are transmitted once and referenced across planned
 actions, completion criteria and spatial work. The expanded contract remains the

@@ -31,6 +31,8 @@ def main():
 
     parser.add_argument("request", nargs="?", help="视频需求描述 (自然语言)")
     parser.add_argument("--resume", metavar="WORKSPACE", help="从已有 output 工作区继续")
+    parser.add_argument('--redo-from-shot', type=int, metavar='N',
+                        help='继承此前已验收镜头，从第 N 镜另开一轮；与 --resume、--authorize-paid-takes 合用')
     parser.add_argument('--authorize-paid-takes', type=int,
                         help='恢复已通过纯规划且无视频提交的工作区时，显式授权本次视频提交总上限')
     parser.add_argument("--plan-only", action="store_true", help="只生成并审查分镜，保存后停止，不提交视频任务；可用 --resume 继续")
@@ -59,7 +61,16 @@ def main():
         help="导出平台 (youtube tiktok bilibili instagram_reels instagram_feed)",
     )
 
+    parser.add_argument('--crew',choices=('auto','action','wuxia','off'),
+                        help='动作组：自动选派、动作指导、动作指导与武术指导，或关闭')
+    parser.add_argument('--pregen-anchors', action='store_true', default=None,
+                        help='启用 Stage 1.5：先生成角色定妆图和分镜关键帧锚图，锁定画面并解锁波次并行生成')
+    parser.add_argument('--no-parallel', dest='parallel_waves', action='store_false', default=None,
+                        help='禁用无依赖镜头的波次并行调度，强制严格逐镜串行执行')
     args = parser.parse_args()
+    if args.redo_from_shot is not None and (
+            not args.resume or args.authorize_paid_takes is None or args.plan_only or args.request):
+        parser.error('--redo-from-shot 需要父工作区和本轮明确授权次数')
     if args.authorize_paid_takes is not None and (not args.resume or args.plan_only):
         parser.error('--authorize-paid-takes 仅用于恢复纯规划工作区并开始生成')
 
@@ -72,6 +83,7 @@ def main():
             args.platforms,
             args.paid_take_budget,
             args.motion_control,
+            args.crew,
             args.take_policy,
             args.delivery_mode,
             args.planning_repair,
@@ -84,7 +96,11 @@ def main():
         parser.error("请提供视频需求，或使用 --resume WORKSPACE")
 
     try:
-        if args.authorize_paid_takes is not None:
+        if args.redo_from_shot is not None:
+            from pipeline.shot_revision import prepare_revision
+            args.resume = prepare_revision(args.resume, args.redo_from_shot, args.authorize_paid_takes)
+            print(f'本轮工作区：{args.resume}', flush=True)
+        elif args.authorize_paid_takes is not None:
             from pipeline.run_state import RunWorkspace
             RunWorkspace.resume(args.resume).authorize_planned_generation(args.authorize_paid_takes)
         pipeline = (
@@ -98,9 +114,12 @@ def main():
                 platforms=args.platforms or ["youtube", "tiktok"],
                 paid_take_budget=args.paid_take_budget,
                 motion_control=args.motion_control or "auto",
+                crew=args.crew or 'auto',
                 take_policy=args.take_policy or 'completion_first',
                 delivery_mode='reviewed' if args.delivery_mode in (None, 'strict') else args.delivery_mode,
                 planning_repair=args.planning_repair if args.planning_repair is not None else True,
+                pregen_anchors=args.pregen_anchors,
+                parallel_waves=args.parallel_waves,
             )
         )
         pipeline.plan_only = args.plan_only

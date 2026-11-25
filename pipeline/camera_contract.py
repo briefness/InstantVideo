@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from pipeline.production_plan import classify_framing
+from pipeline.framing import classify_framing
 
 
 _MOVES = {

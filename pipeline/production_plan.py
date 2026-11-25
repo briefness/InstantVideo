@@ -15,7 +15,7 @@ CANONICAL_FRAMING = {'wide': 'wide shot', 'medium': 'medium shot', 'close_detail
 def build_production_plan(content_focus: str, target_duration: int, *, intent: dict | None = None,
                           contract_version: str = 'production-plan-v8-request-shape',
                           duration_allocation: list[int] | None = None,
-                          duration_limits: dict | None = None) -> dict:
+                          duration_limits: dict | None = None, performance_team: str | None = None) -> dict:
     """Allocate executable slots without deciding story-specific content."""
     if intent is not None:
         from pipeline.models import DirectorIntentSpec
@@ -43,6 +43,10 @@ def build_production_plan(content_focus: str, target_duration: int, *, intent: d
             raise ValueError('不支持的意图计划版本')
         if intent['content_focus'] != content_focus:
             raise ValueError('意图与生产计划重心不一致')
+        if (contract_version == 'production-plan-v8-request-shape'
+                and intent.get('interaction_duration_requirement')):
+            for slot in slots:
+                slot['duration_evidence_sampling'] = 'edit-boundaries-v1'
         if contract_version in {'production-plan-v6-performance', 'production-plan-v7-film-rhythm', 'production-plan-v8-request-shape'}:
             for slot in slots:
                 slot['choreography'] = ('exact' if intent['motion_control'] == 'reference_motion'
@@ -89,13 +93,32 @@ def build_production_plan(content_focus: str, target_duration: int, *, intent: d
         "planned_duration": sum(durations),
         "slots": slots,
     }
+    if performance_team is not None:
+        if performance_team not in ('action','wuxia'):
+            raise ValueError('未知的动作指导岗位')
+        plan['performance_team'] = performance_team
+        for slot in slots:
+            slot['performance_team'] = performance_team
     if intent:
         plan['director_intent'] = deepcopy(intent)
+        if intent.get('interaction_duration_requirement'):
+            plan['interaction_duration_requirement'] = deepcopy(intent['interaction_duration_requirement'])
+            if contract_version == 'production-plan-v8-request-shape':
+                required = float(intent['interaction_duration_requirement']['seconds'])
+                available = sum(slot['duration'] - slot.get('result_hold_seconds', 0)
+                                for slot in slots)
+                if required > available + 1e-6:
+                    raise ValueError(
+                        f'明确交互时长 {required:g} 秒超过计划可用动作时间 {available:g} 秒')
+                plan['min_interaction_seconds'] = max(
+                    required, float(plan.get('min_interaction_seconds', 0)))
         if (contract_version in {'production-plan-v7-film-rhythm', 'production-plan-v8-request-shape'} and intent['pacing'] == 'dense'
                 and all(s.get('choreography') == 'flexible' for s in slots)):
             # Preserve the film's existing density requirement, but let authored tasks
             # allocate it across shots. Exact/reference reproduction retains local windows.
-            plan['min_interaction_seconds'] = round(sum(s['min_interaction_seconds'] for s in slots), 2)
+            plan['min_interaction_seconds'] = max(
+                float(plan.get('min_interaction_seconds', 0)),
+                round(sum(s['min_interaction_seconds'] for s in slots), 2))
             for slot in slots:
                 slot['min_interaction_seconds'] = 0.
     if duration_allocation is not None:
@@ -118,6 +141,15 @@ def apply_production_plan(storyboard: dict, plan: dict) -> None:
         shot["shot_id"] = slot["shot_id"]
         shot["duration"] = slot["duration"]
         shot["production_slot"] = slot
+        shot.pop('performer_qualities',None)
+        if slot.get('performance_team'):
+            # A creative preference may be absent. The team's baseline applies
+            # to the whole cast until the director chooses an individual quality.
+            baseline = 'sustained' if slot['performance_team']=='wuxia' else 'even'
+            cast = {c['name']:c.get('screen_quality') or baseline for c in storyboard.get('characters',[])
+                    if c['name'] in shot.get('characters',[]) and slot.get('choreography')!='exact'}
+            if cast:
+                shot['performer_qualities'] = cast
 
         camera = shot.get("camera")
         camera = dict(camera) if isinstance(camera, dict) else {}
@@ -179,7 +211,7 @@ def production_plan_issues(storyboard: dict) -> list[str]:
             intent = plan['director_intent']
             expected = build_production_plan(plan['content_focus'], plan['target_duration'], intent=intent,
                 contract_version=plan['version'], duration_allocation=plan.get('duration_allocation'),
-                duration_limits=plan.get('duration_limits'))
+                duration_limits=plan.get('duration_limits'),performance_team=plan.get('performance_team'))
             if ProductionPlanSpec.model_validate(expected) != ProductionPlanSpec.model_validate(plan):
                 return ['ProductionPlan 时间预算或槽位偏离冻结意图，不能降低动作要求']
         except (KeyError, TypeError, ValueError):
@@ -310,23 +342,7 @@ def reference_policy(shot: dict) -> str | None:
     return slot.get("reference_policy") if isinstance(slot, dict) else None
 
 
-def classify_framing(value: object) -> str | None:
-    """Normalize editorial shot-size language for every plan consumer."""
-    text = str(value or "").strip().lower().replace("_", " ").replace("-", " ")
-    if any(marker in text for marker in (
-        "extreme close", "medium close", "close up", "close shot",
-        "close framing", "macro", "detail", "特写", "近景", "细节",
-    )):
-        return "close_detail"
-    if any(marker in text for marker in (
-        "medium", "mid shot", "waist", "full body", "full shot", "中景", "全身",
-    )):
-        return "medium"
-    if any(marker in text for marker in (
-        "extreme wide", "wide", "long shot", "establishing", "远景", "全景",
-    )):
-        return "wide"
-    return None
+from pipeline.framing import classify_framing
 
 
 def _allocate_durations(target_duration: int, shot_count: int) -> list[int]:

@@ -117,6 +117,10 @@ def test_actual_source_runs_new_observation_path_and_resumes_without_another_cal
         # 离线观察替身，不把真实失败响应中的关系改成成功的生产记录。
         result['spatial_guidance'] = dict.fromkeys(ctx['spatial_context']['entities'])
         result['spatial_guidance']['dining_table'] = [[.63,.54],[.99,.54],[.99,.64],[.63,.64]]
+        if ctx.get('performance_beats'):
+            from pipeline.successor_previs import CHANNELS
+            result['motion_keys'] = {f'b{i}': {channel: [0, 0] for channel in CHANNELS}
+                                     for i, _ in enumerate(ctx['performance_beats'], 1)}
         return completion(result)
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     tail = str(ROOT/'shots/shot_001_lastframe.jpg')
@@ -125,6 +129,8 @@ def test_actual_source_runs_new_observation_path_and_resumes_without_another_cal
     assert result['spatial_guidance']['unlocated'] == ['empty_dining_chair', 'warm_water_glass']
     generator = object.__new__(VideoGenerator)
     generator.output_dir, generator.character_refs = tmp_path, {}
+    from pipeline.identity_observations import IdentityObservations
+    generator.identity_observations = IdentityObservations(tmp_path)
     refs, role = generator._build_image_refs(result, tail, previous)
     materials = material_plan(refs, role)
     assert [m['type'] for m in materials['content']] == ['video_url','image_url']

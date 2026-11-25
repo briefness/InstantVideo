@@ -162,6 +162,12 @@ def annotated_wire(schema):
     if event_schema:
         for item, event_id in zip(value['action_event_evidence'], event_schema['items']['properties']['event_id']['enum']):
             item['event_id'] = event_id
+            timing = item.get('sampled_timing', {})
+            if 'activity_samples' in timing:
+                # This fixture observes one interaction at the causal marker and a held state afterwards.
+                timing['activity_samples'] = [
+                    'active' if sample == timing['effect_sample'] else 'inactive'
+                    for sample in range(1, len(timing['activity_samples']) + 1)]
     return value
 
 

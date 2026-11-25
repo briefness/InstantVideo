@@ -195,7 +195,7 @@ async def test_sensitive_content_policy_is_moderation_not_privacy():
     tasks.get = lambda **_kwargs: SimpleNamespace(
         status="failed",
         error=SimpleNamespace(
-            code="InputTextSensitiveContentDetected.PolicyViolation",
+            code="InputTextSensitiveContentDetected",
             message="The request violates the content policy.",
         ),
     )
@@ -209,7 +209,7 @@ async def test_sensitive_content_policy_is_moderation_not_privacy():
     assert result["error_type"] == "moderation"
     assert result["error_locus"] == "input_text"
     assert result["error_code"] == (
-        "InputTextSensitiveContentDetected.PolicyViolation"
+        "InputTextSensitiveContentDetected"
     )
 
 

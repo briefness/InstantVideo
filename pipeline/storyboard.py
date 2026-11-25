@@ -285,6 +285,7 @@ def generate_storyboard(
     save_diagnostic: Callable[[str, dict], None] | None = None,
     planning_checkpoint=None,
     allow_repair: bool = True,
+    crew: str | None = None,
 ) -> dict:
     """
     调用 LLM 根据用户需求生成结构化分镜脚本
@@ -326,7 +327,9 @@ def generate_storyboard(
         intent = DirectorIntentSpec.model_validate(intent).model_dump()
     content_focus = intent['content_focus']
     target_duration = intent.get('requested_duration_seconds') or target_duration
+    from pipeline.film_crew import select_team
     production_plan = build_production_plan(content_focus, target_duration, intent=intent,
+        performance_team=select_team(crew,intent),
         duration_limits={key: execution_contract['hard_limits'][key]
                          for key in ('min_duration', 'max_duration')})
     execution_contract = planning_execution_contract(resolution, aspect_ratio, production_plan)
@@ -1775,10 +1778,12 @@ def _check_prop_continuity(shots: list[dict]) -> list[str]:
         if not new_props:
             continue
 
-        # 检查 prompt_en 中是否有引入动作
-        prompt = curr_shot.get("prompt_en", "").lower()
-        prompt_words = set(prompt.split())
-        has_intro_verb = bool(prompt_words & _INTRODUCTION_VERBS)
+        # 检查 prompt_en / visual_description 中是否有引入动作（兼容标点与中文动词）
+        prompt = f"{curr_shot.get('prompt_en', '')} {curr_shot.get('visual_description', '')}".lower()
+        prompt_words = set(re.findall(r"[a-z]+", prompt))
+        has_intro_verb = bool(prompt_words & _INTRODUCTION_VERBS) or bool(
+            re.search(r"拿起|取出|递给|放上|放置|掏出|端出|拎着|手持|带来|拔出|抽出|递出", prompt)
+        )
 
         if not has_intro_verb:
             prop_list = ", ".join(sorted(new_props))

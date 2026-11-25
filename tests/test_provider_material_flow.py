@@ -109,9 +109,15 @@ async def test_original_failure_material_lifecycle_to_export_or_single_rejection
         assert counts == [len(v) for v in (services.author.calls, services.sdk_requests, services.reviews)]
     second = services.sdk_requests[1]
     assert second['model'] == 'doubao-seedance-2.0-fast'
-    assert second['content'][1:] == [{'type':'video_url', 'video_url':
-        {'url':'https://example.com/original-1.mp4'}, 'role':'reference_video'}]
-    assert 'data:image' not in json.dumps(second)
+    from tools.match_previs import guide_uri
+    shot2 = json.loads((pipeline.workspace/'continuations/shot_002.json').read_text())['execution_shot']
+    expected = [{'type':'video_url', 'video_url':
+        {'url':'https://example.com/original-1.mp4'}, 'role':'reference_video'},
+        {'type':'image_url','image_url':{'url':'https://example.com/official-1.png'},'role':'reference_image'}]
+    match = shot2['motion_match']
+    if match['measurement']['tracks']:
+        expected.append({'type':'image_url','image_url':{'url':guide_uri(match)},'role':'reference_image'})
+    assert second['content'][1:] == expected
     assert 'XiaoAn' in second['content'][0]['text'] and 'LinAyi' in second['content'][0]['text']
     assert len(services.author.calls) == 6 and len(services.planning) == 1
     assert records == snapshot

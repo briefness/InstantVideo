@@ -54,7 +54,7 @@ class Responses:
 def intent_reply(request, focus='action', pacing='dense'):
     return {'content_focus': focus, 'pacing': pacing, 'intent_evidence': request,
             'ending_requirement': '', 'ending_evidence': '',
-            'completion_goals': [{'goal': request, 'basis': 'user', 'evidence': request}]}
+            'completion_goals': [{'goal': request, 'basis': 'user', 'evidence': request, 'review_scope': 'shot'}]}
 
 
 @pytest.fixture(autouse=True)

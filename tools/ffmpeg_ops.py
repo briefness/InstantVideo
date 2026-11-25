@@ -9,10 +9,14 @@ import os
 import math
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional
 
 import config
+
+_FFPROBE_TIMEOUT = 30
+_FFMPEG_TIMEOUT = 600
 
 
 def get_video_duration(filepath: str) -> float:
@@ -20,8 +24,10 @@ def get_video_duration(filepath: str) -> float:
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration",
          "-of", "default=noprint_wrappers=1:nokey=1", filepath],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=_FFPROBE_TIMEOUT,
     )
+    if result.returncode != 0 or not result.stdout.strip():
+        raise RuntimeError(f"ffprobe 获取时长失败 ({filepath}): {result.stderr.strip()}")
     return float(result.stdout.strip())
 
 
@@ -31,8 +37,10 @@ def get_video_info(filepath: str) -> dict:
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-print_format", "json",
          "-show_format", "-show_streams", filepath],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=_FFPROBE_TIMEOUT,
     )
+    if result.returncode != 0 or not result.stdout.strip():
+        raise RuntimeError(f"ffprobe 获取视频信息失败 ({filepath}): {result.stderr.strip()}")
     return json.loads(result.stdout)
 
 
@@ -41,8 +49,10 @@ def has_audio_track(filepath: str) -> bool:
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "a",
          "-show_entries", "stream=codec_type", "-of", "csv=p=0", filepath],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=_FFPROBE_TIMEOUT,
     )
+    if result.returncode != 0:
+        raise RuntimeError(f"ffprobe 检测音轨失败 ({filepath}): {result.stderr.strip()}")
     return "audio" in result.stdout
 
 
@@ -104,7 +114,7 @@ def normalize_video(
         ]
     if duration is not None:
         cmd[-1:-1] = ["-t", str(duration)]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=_FFMPEG_TIMEOUT)
 
 
 # ─── 视频拼接 & 转场 ───
@@ -236,21 +246,26 @@ def concat_with_transitions(
         raise ValueError("没有视频文件")
 
     if len(video_files) == 1:
-        subprocess.run(["cp", video_files[0], output_path], check=True)
+        shutil.copy2(video_files[0], output_path)
         return
 
     # 获取每个视频的时长
     durations = [get_video_duration(f) for f in video_files]
 
-    # 提取类型和时长
-    t_types = [t[0] if i < len(transitions) else "crossfade"
-               for i, t in enumerate(transitions)]
-    t_durs = [t[1] if i < len(transitions) else 0.5
-              for i, t in enumerate(transitions)]
+    # 提取类型和时长（按边界数 len(video_files) - 1 对齐，不足时回退默认转场）
+    boundary_count = len(video_files) - 1
+    t_types = [
+        transitions[i][0] if i < len(transitions) else "crossfade"
+        for i in range(boundary_count)
+    ]
+    t_durs = [
+        transitions[i][1] if i < len(transitions) else 0.5
+        for i in range(boundary_count)
+    ]
 
     # 检查是否全是硬切
     all_cuts = all(
-        TRANSITION_MAP.get(t_types[i]) is None
+        TRANSITION_MAP.get(_normalize_transition_type(t_types[i]), "fade") is None
         for i in range(len(video_files) - 1)
     )
     if all_cuts:
@@ -322,11 +337,12 @@ def concat_with_transitions(
         "-filter_complex", filter_complex,
         "-map", "[vout]", "-map", "[aout]",
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart",
         output_path,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=_FFMPEG_TIMEOUT)
 
 
 def concat_simple(video_files: list[str], output_path: str):
@@ -334,15 +350,21 @@ def concat_simple(video_files: list[str], output_path: str):
     if not video_files:
         raise ValueError("没有视频文件")
     if len(video_files) == 1:
-        subprocess.run(["cp", video_files[0], output_path], check=True)
+        shutil.copy2(video_files[0], output_path)
         return
 
     if _stream_copy_compatible(video_files):
-        list_file = str(Path(output_path).parent / "concat_list.txt")
+        parent = Path(output_path).parent
+        parent.mkdir(parents=True, exist_ok=True)
+        fd, list_file = tempfile.mkstemp(dir=str(parent), prefix=".concat_", suffix=".txt")
         try:
-            with open(list_file, "w") as f:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 for video_file in video_files:
-                    f.write(f"file '{os.path.abspath(video_file)}'\n")
+                    abs_path = os.path.abspath(video_file)
+                    if "\n" in abs_path or "\r" in abs_path:
+                        raise ValueError(f"视频路径包含非法换行符: {video_file!r}")
+                    escaped = abs_path.replace("'", r"'\''")
+                    f.write(f"file '{escaped}'\n")
             result = subprocess.run(
                 [
                     "ffmpeg", "-y", "-f", "concat", "-safe", "0",
@@ -352,6 +374,7 @@ def concat_simple(video_files: list[str], output_path: str):
                     output_path,
                 ],
                 capture_output=True,
+                timeout=_FFMPEG_TIMEOUT,
             )
             if result.returncode == 0:
                 return
@@ -391,7 +414,7 @@ def concat_simple(video_files: list[str], output_path: str):
         "-movflags", "+faststart",
         output_path,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=_FFMPEG_TIMEOUT)
 
 
 def _stream_copy_compatible(video_files: list[str]) -> bool:
@@ -431,7 +454,7 @@ def extract_middle_frame(video_path: str, output_path: str):
         "-i", video_path, "-frames:v", "1",
         "-q:v", "2", output_path,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=_FFMPEG_TIMEOUT)
 
 
 # ─── 调色 ───
@@ -439,15 +462,33 @@ def extract_middle_frame(video_path: str, output_path: str):
 def _escape_filter_path(path: str) -> str:
     r"""转义 FFmpeg filter 中的路径特殊字符
 
-    FFmpeg filtergraph 中 : ; ' \ [ ] 等都是特殊字符,
-    需要用反斜杠转义。
+    先转义反斜杠，再转义 : ; , = ' [ ] 与空格，避免二次破坏转义序列。
     """
-    # FFmpeg filter 路径中需要转义的字符
-    for ch in ("'", "\\", ":", ";", "[", "]"):
+    if "\n" in path or "\r" in path:
+        raise ValueError(f"FFmpeg 滤镜路径包含非法换行符: {path!r}")
+    for ch in ("\\", "'", ":", ";", ",", "=", "[", "]"):
         path = path.replace(ch, f"\\{ch}")
-    # 空格也需要转义
     path = path.replace(" ", "\\ ")
     return path
+
+
+def _sanitize_ass_style_value(value: str) -> str:
+    """移除 ASS force_style 键值中的分隔与注入字符。"""
+    return "".join(ch for ch in str(value) if ch not in {"'", '"', ":", ";", ",", "[", "]", "\\", "\n", "\r"})
+
+
+def _escape_drawtext_text(text: str) -> str:
+    r"""安全转义 FFmpeg drawtext 的 text 参数，阻断滤镜注入与 %{...} 宏展开。"""
+    cleaned = str(text).replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = cleaned.replace("\\", "\\\\")
+    cleaned = cleaned.replace("%", "%%")
+    cleaned = cleaned.replace("'", "\\'")
+    cleaned = cleaned.replace(":", "\\:")
+    cleaned = cleaned.replace(";", "\\;")
+    cleaned = cleaned.replace(",", "\\,")
+    cleaned = cleaned.replace("[", "\\[").replace("]", "\\]")
+    cleaned = cleaned.replace("\n", "\\n")
+    return cleaned
 
 
 def apply_lut(
@@ -468,10 +509,11 @@ def apply_lut(
         ),
         "-map", "[vout]", "-map", "0:a?",
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+        "-pix_fmt", "yuv420p",
         "-c:a", "copy",
         output_path,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=_FFMPEG_TIMEOUT)
 
 
 def apply_visual_filters(
@@ -503,9 +545,11 @@ def apply_visual_filters(
 
     # 字幕烧录 (如果有)
     if srt_path and Path(srt_path).exists() and Path(srt_path).stat().st_size > 10:
+        safe_srt = _escape_filter_path(srt_path)
+        safe_font = _sanitize_ass_style_value(font_name)
         force_style = (
-            f"FontName={font_name},"
-            f"FontSize={font_size},"
+            f"FontName={safe_font},"
+            f"FontSize={int(font_size)},"
             f"PrimaryColour=&H00FFFFFF,"
             f"OutlineColour=&H00000000,"
             f"BackColour=&H80000000,"
@@ -513,11 +557,11 @@ def apply_visual_filters(
             f"Outline=1,Shadow=0,"
             f"Alignment=2,MarginV=30"
         )
-        vf_parts.append(f"subtitles=filename={srt_path}:force_style='{force_style}'")
+        vf_parts.append(f"subtitles=filename={safe_srt}:force_style='{force_style}'")
 
     if not vf_parts:
         # 无滤镜需要应用, 直接复制
-        subprocess.run(["cp", input_path, output_path], check=True)
+        shutil.copy2(input_path, output_path)
         return
 
     # 构建 filter: 如果只有一个滤镜直接用 -vf, 多个用 -filter_complex
@@ -527,6 +571,7 @@ def apply_visual_filters(
             "ffmpeg", "-y", "-i", input_path,
             "-vf", vf_parts[0],
             "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-pix_fmt", "yuv420p",
             "-c:a", "copy",
             output_path,
         ]
@@ -544,27 +589,35 @@ def apply_visual_filters(
             "-filter_complex", filter_complex,
             "-map", "[vout]", "-map", "0:a?",
             "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+            "-pix_fmt", "yuv420p",
             "-c:a", "copy",
             output_path,
         ]
 
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=_FFMPEG_TIMEOUT)
     if result.returncode != 0:
         print(f"  ⚠ 合并视觉滤镜失败, 回退分步处理: {result.stderr[-200:]}")
         # 回退: 分步处理
         intermediate = input_path
-        if lut_path and Path(lut_path).exists():
-            lut_out = str(Path(output_path).parent / "_lut_temp.mp4")
-            apply_lut(input_path, lut_path, lut_out, lut_intensity)
-            intermediate = lut_out
-        if srt_path and Path(srt_path).exists() and Path(srt_path).stat().st_size > 10:
-            burn_subtitles(intermediate, srt_path, output_path, font_name, font_size)
-        elif intermediate != output_path:
-            subprocess.run(["cp", intermediate, output_path], check=True)
-        # 清理临时文件
-        temp_file = Path(output_path).parent / "_lut_temp.mp4"
-        if temp_file.exists():
-            temp_file.unlink()
+        lut_temp_path: Path | None = None
+        try:
+            if lut_path and Path(lut_path).exists():
+                fd, lut_out = tempfile.mkstemp(
+                    dir=str(Path(output_path).parent),
+                    prefix="._lut_temp_",
+                    suffix=".mp4",
+                )
+                os.close(fd)
+                lut_temp_path = Path(lut_out)
+                apply_lut(input_path, lut_path, lut_out, lut_intensity)
+                intermediate = lut_out
+            if srt_path and Path(srt_path).exists() and Path(srt_path).stat().st_size > 10:
+                burn_subtitles(intermediate, srt_path, output_path, font_name, font_size)
+            elif intermediate != output_path:
+                shutil.copy2(intermediate, output_path)
+        finally:
+            if lut_temp_path is not None:
+                lut_temp_path.unlink(missing_ok=True)
 
 
 # ─── 音频混合 ───
@@ -580,13 +633,16 @@ def add_background_music(
     """为视频添加背景音乐 (音量调节 + 淡入淡出)"""
     video_duration = get_video_duration(video_path)
     has_audio = has_audio_track(video_path)
+    eff_fade_in = max(0.0, min(fade_in, video_duration / 2.0))
+    eff_fade_out = max(0.0, min(fade_out, video_duration / 2.0))
+    fade_out_start = max(0.0, video_duration - eff_fade_out)
 
     if has_audio:
         # 视频已有音频 (Seedance 原生) → 混音
         filter_complex = (
             f"[1:a]atrim=0:{video_duration},"
-            f"afade=t=in:st=0:d={fade_in},"
-            f"afade=t=out:st={video_duration - fade_out}:d={fade_out},"
+            f"afade=t=in:st=0:d={eff_fade_in},"
+            f"afade=t=out:st={fade_out_start}:d={eff_fade_out},"
             f"volume={music_volume}[bgm];"
             f"[0:a][bgm]amix=inputs=2:duration=first:dropout_transition=3[aout]"
         )
@@ -594,8 +650,8 @@ def add_background_music(
         # 视频无音频 → 直接加音乐
         filter_complex = (
             f"[1:a]atrim=0:{video_duration},"
-            f"afade=t=in:st=0:d={fade_in},"
-            f"afade=t=out:st={video_duration - fade_out}:d={fade_out},"
+            f"afade=t=in:st=0:d={eff_fade_in},"
+            f"afade=t=out:st={fade_out_start}:d={eff_fade_out},"
             f"volume={music_volume}[aout]"
         )
 
@@ -608,7 +664,7 @@ def add_background_music(
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
         output_path,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=_FFMPEG_TIMEOUT)
 
 
 def mix_voiceover_with_ducking(
@@ -625,10 +681,11 @@ def mix_voiceover_with_ducking(
     """
     if not voiceover_segments:
         # 无口播，直接复制
-        subprocess.run(["cp", video_path, output_path], check=True)
+        shutil.copy2(video_path, output_path)
         return
 
     video_duration = get_video_duration(video_path)
+    video_has_audio = has_audio_track(video_path)
 
     # 策略: 先把所有口播片段用 adelay+amix 合并成一条完整的口播轨,
     # 再用 sidechaincompress 让口播轨控制背景音量 (ducking)。
@@ -648,7 +705,7 @@ def mix_voiceover_with_ducking(
 
     # 1. 每段口播做延迟定位 + 音量
     for i, seg in enumerate(voiceover_segments):
-        delay_ms = int(seg["start_time"] * 1000)
+        delay_ms = max(0, int(seg["start_time"] * 1000))
         parts.append(
             f"[{i+1}:a]adelay={delay_ms}|{delay_ms},"
             f"apad=whole_dur={video_duration},"
@@ -657,24 +714,26 @@ def mix_voiceover_with_ducking(
 
     # 2. 所有口播混合成一条轨
     if n == 1:
-        parts.append(f"[vo0]acopy[voall]")
+        parts.append("[vo0]acopy[voall]")
     else:
         vo_inputs = "".join(f"[vo{i}]" for i in range(n))
         parts.append(
             f"{vo_inputs}amix=inputs={n}:duration=longest:normalize=0[voall]"
         )
 
-    # 3. 用 sidechaincompress 做 ducking: 口播轨作为侧链输入,
-    #    控制视频原始音频的压缩量。人声出现时背景被压低。
-    parts.append(
-        f"[0:a][voall]sidechaincompress="
-        f"threshold=0.02:ratio={ducking_ratio}:attack=200:release=1000[bg_ducked]"
-    )
-
-    # 4. 把 ducked 背景 + 口播混在一起
-    parts.append(
-        f"[bg_ducked][voall]amix=inputs=2:duration=first:normalize=0[aout]"
-    )
+    if video_has_audio:
+        # 3. 用 sidechaincompress 做 ducking: 口播轨作为侧链输入,
+        #    控制视频原始音频的压缩量。人声出现时背景被压低。
+        parts.append(
+            f"[0:a][voall]sidechaincompress="
+            f"threshold=0.02:ratio={ducking_ratio}:attack=200:release=1000[bg_ducked]"
+        )
+        # 4. 把 ducked 背景 + 口播混在一起
+        parts.append(
+            "[bg_ducked][voall]amix=inputs=2:duration=first:normalize=0[aout]"
+        )
+    else:
+        parts.append("[voall]acopy[aout]")
 
     filter_complex = ";".join(parts)
 
@@ -684,7 +743,7 @@ def mix_voiceover_with_ducking(
         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
         output_path,
     ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=_FFMPEG_TIMEOUT)
 
 
 # ─── 字幕 ───
@@ -696,10 +755,12 @@ def burn_subtitles(
     font_name: str = "PingFang SC",
     font_size: int = 24,
 ):
-    """硬字幕烧录 — 使用 -i 输入 SRT 避免路径转义问题"""
+    """硬字幕烧录（严格转义字幕路径与样式参数）"""
+    safe_srt = _escape_filter_path(srt_path)
+    safe_font = _sanitize_ass_style_value(font_name)
     force_style = (
-        f"FontName={font_name},"
-        f"FontSize={font_size},"
+        f"FontName={safe_font},"
+        f"FontSize={int(font_size)},"
         f"PrimaryColour=&H00FFFFFF,"
         f"OutlineColour=&H00000000,"
         f"BackColour=&H80000000,"
@@ -711,15 +772,14 @@ def burn_subtitles(
     cmd = [
         "ffmpeg", "-y",
         "-i", video_path,
-        "-i", srt_path,
         "-map", "0:v", "-map", "0:a?",
-        "-vf", f"ass={srt_path}" if srt_path.endswith('.ass') else
-               f"subtitles=filename={srt_path}:force_style='{force_style}'",
+        "-vf", f"ass={safe_srt}" if srt_path.endswith('.ass') else
+               f"subtitles=filename={safe_srt}:force_style='{force_style}'",
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
         "-c:a", "copy",
         output_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=_FFMPEG_TIMEOUT)
     if result.returncode != 0:
         print(f"  ⚠ subtitles 滤镜失败, 尝试 drawtext 方案...")
         _burn_with_drawtext(video_path, srt_path, output_path, font_name, font_size)
@@ -734,28 +794,28 @@ def _burn_with_drawtext(video_path: str, srt_path: str, output_path: str,
         subs = pysrt.open(srt_path, encoding='utf-8')
     except Exception:
         print("  ⚠ SRT 解析失败, 跳过字幕")
-        subprocess.run(["cp", video_path, output_path], check=True)
+        shutil.copy2(video_path, output_path)
         return
 
     if not subs:
-        subprocess.run(["cp", video_path, output_path], check=True)
+        shutil.copy2(video_path, output_path)
         return
 
     drawtext_filters = []
     for sub in subs:
         start = sub.start.ordinal / 1000.0
         end = sub.end.ordinal / 1000.0
-        text = sub.text.replace("'", "'\\''" ).replace(":", "\\:")
+        text = _escape_drawtext_text(sub.text)
 
         drawtext_filters.append(
             f"drawtext=text='{text}'"
-            f":fontsize={font_size}:fontcolor=white:borderw=2:bordercolor=black"
+            f":fontsize={int(font_size)}:fontcolor=white:borderw=2:bordercolor=black"
             f":x=(w-text_w)/2:y=h-th-40"
             f":enable='between(t,{start:.2f},{end:.2f})'"
         )
 
     if not drawtext_filters:
-        subprocess.run(["cp", video_path, output_path], check=True)
+        shutil.copy2(video_path, output_path)
         return
 
     vf = ",".join(drawtext_filters)
@@ -767,10 +827,10 @@ def _burn_with_drawtext(video_path: str, srt_path: str, output_path: str,
         "-c:a", "copy",
         output_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=_FFMPEG_TIMEOUT)
     if result.returncode != 0:
         print("  ⚠ drawtext 也失败, 跳过字幕")
-        subprocess.run(["cp", video_path, output_path], check=True)
+        shutil.copy2(video_path, output_path)
 
 
 # ─── 片头片尾 ───
@@ -802,6 +862,7 @@ def _resolve_title_font(text: str) -> str:
                 ["fc-match", "-f", "%{file}\n", f"{family}:charset={codepoints}"],
                 capture_output=True,
                 text=True,
+                timeout=_FFPROBE_TIMEOUT,
             )
             font_path = result.stdout.splitlines()[0].strip() if result.stdout else ""
             if result.returncode == 0 and font_path and Path(font_path).is_file():
@@ -824,16 +885,16 @@ def generate_title_card(
     片头也输出静音 AAC 轨。否则它与后续正片拼接时，concat demuxer
     会按第一段流结构输出，导致整条成片音频被丢弃。
     """
-    font_file = _resolve_title_font(title + subtitle)
+    font_file = _escape_filter_path(_resolve_title_font(title + subtitle))
     size = resolution.replace(":", "x")
 
-    safe_title = title.replace(":", "\\:").replace("'", "'\\''" )
-    safe_subtitle = subtitle.replace(":", "\\:").replace("'", "'\\''" ) if subtitle else ""
+    safe_title = _escape_drawtext_text(title)
+    safe_subtitle = _escape_drawtext_text(subtitle) if subtitle else ""
 
     filter_parts = [
         f"color=c=black:s={size}:d={duration}[bg]",
         (
-            f"[bg]drawtext=fontfile='{font_file}'"
+            f"[bg]drawtext=fontfile={font_file}"
             f":text='{safe_title}'"
             f":fontsize=64:fontcolor=white"
             f":x=(w-text_w)/2:y=(h-text_h)/2-30"
@@ -843,7 +904,7 @@ def generate_title_card(
 
     if safe_subtitle:
         filter_parts.append(
-            f"[t1]drawtext=fontfile='{font_file}'"
+            f"[t1]drawtext=fontfile={font_file}"
             f":text='{safe_subtitle}'"
             f":fontsize=32:fontcolor=white@0.7"
             f":x=(w-text_w)/2:y=(h/2)+40"
@@ -869,7 +930,7 @@ def generate_title_card(
         "-movflags", "+faststart",
         output_path,
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=_FFMPEG_TIMEOUT)
     if result.returncode != 0:
         raise RuntimeError(f"片头生成失败: {result.stderr[-500:]}")
 
@@ -938,7 +999,7 @@ def validate_publish_ready(
         issues.append("缺少音频流")
 
     duration = float(info.get("format", {}).get("duration") or 0.0)
-    if duration < min_duration:
+    if not math.isfinite(duration) or duration < min_duration:
         issues.append(f"时长过短: {duration:.2f}s < {min_duration:.2f}s")
     if expected_duration is not None:
         delta = abs(duration - expected_duration)
@@ -966,9 +1027,15 @@ def validate_publish_ready(
         height = int(video.get("height") or 0)
         pix_fmt = video.get("pix_fmt")
         sar = video.get("sample_aspect_ratio")
+        picture_duration = float(video.get("duration") or 0)
+        if expected_duration is not None and (
+            not math.isfinite(picture_duration) or abs(picture_duration - expected_duration) > duration_tolerance
+        ):
+            issues.append(f"视频轨时长偏差：实际 {picture_duration:.3f}s，预期 {expected_duration:.3f}s")
 
         report.update({
             "video_codec": video.get("codec_name"),
+            "video_duration": picture_duration,
             "width": width,
             "height": height,
             "pix_fmt": pix_fmt,
@@ -1013,7 +1080,7 @@ def export_for_platform(
     source: str,
     platform: str,
     output_path: str,
-    crop: str = "center",
+    crop: str = "fit",
 ):
     """导出指定平台规格的视频"""
     if platform not in PLATFORM_SPECS:
@@ -1054,4 +1121,4 @@ def export_for_platform(
             "-movflags", "+faststart",
             output_path,
         ]
-    subprocess.run(cmd, check=True, capture_output=True)
+    subprocess.run(cmd, check=True, capture_output=True, timeout=_FFMPEG_TIMEOUT)

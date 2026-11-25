@@ -48,8 +48,7 @@ def test_real_request_gets_a_distinct_visual_control_without_replacing_original(
     before = deepcopy(shot)
     result = prepare_continuation(shot, previous, tail, tmp_path, client=client)
     assert result.get('spatial_guidance'), 'actual request needs a non-text control channel'
-    generator = object.__new__(VideoGenerator)
-    generator.output_dir, generator.character_refs = tmp_path, {}
+    generator = VideoGenerator(output_dir=str(tmp_path), review_content=False)
     refs, role = generator._build_image_refs(result, tail, previous)
     plan = material_plan(refs, role)
     assert [x['type'] for x in plan['content']] == ['video_url', 'image_url']

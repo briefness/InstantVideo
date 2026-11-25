@@ -51,11 +51,8 @@ def test_review_tail_and_export_share_selected_prefix_and_cache(long_video, tmp_
         calls.append(timestamp)
         return extract_frame(video, output, timestamp)
     monkeypatch.setattr('pipeline.generator.extract_frame', capture)
-    generator = object.__new__(VideoGenerator)
-    generator.output_dir, generator.character_refs = tmp_path, {}
-    generator.character_ref_hashes = {}
-    (tmp_path / 'shots').mkdir()
-    (tmp_path / 'character_refs').mkdir()
+    monkeypatch.setattr('pipeline.generator.SeedanceAPI', lambda: None)
+    generator = VideoGenerator(str(tmp_path), review_content=False)
     generator._extract_local_tail_frame(1, str(long_video), shot)
     assert calls[-1] == cache['sample_timestamps'][-1]
     generator._register_identity_crops(shot_id=1, video_path=str(long_video),

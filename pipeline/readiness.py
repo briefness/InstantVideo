@@ -15,6 +15,7 @@ from pipeline.causality import (
     interaction_geometry,
     interaction_mode,
 )
+from pipeline.errors import GenerationReadinessError
 from pipeline.narrative import narrative_readiness_issues
 from pipeline.participants import (
     structured_entity_reference_issues,
@@ -23,10 +24,6 @@ from pipeline.participants import (
 from pipeline.production_plan import production_plan_issues
 from pipeline.provider_capabilities import execution_request_issues
 from pipeline.visual_invariants import compile_visual_invariants
-
-
-class GenerationReadinessError(ValueError):
-    """The production plan is incomplete or references unavailable assets."""
 
 
 def storyboard_readiness_issues(storyboard: dict) -> list[str]:

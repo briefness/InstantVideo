@@ -196,9 +196,10 @@ def test_legacy_visual_fields_do_not_reactivate_and_safe_profile_stays_bounded()
     ('搬运交接', 'Parcel', 'passes the parcel to the receiver', 'holds the parcel securely', 'warm light on red brick and woven cardboard'),
     ('信件传递', 'Letter', 'slides the envelope into the listener hands', 'has received the envelope', 'amber windows reflected in a polished oak table'),
     ('车间装配', 'Panel', 'guides the panel into the receiver clamp', 'holds the fitted panel', 'brushed aluminium with blue-grey partitions'),
+    ('排练交棒', 'Baton', 'hands the baton to the partner', 'holds the baton in hand', 'side light across the rehearsal floor'),
 ])
 async def test_formal_fast_chain_reaches_real_sdk_payload_and_export(
-        production_services, monkeypatch, brief, prop, action, result, visual):
+        production_services, monkeypatch, tmp_path, brief, prop, action, result, visual, use_test_model):
     from pathlib import Path
     from types import SimpleNamespace
     import config
@@ -206,11 +207,44 @@ async def test_formal_fast_chain_reaches_real_sdk_payload_and_export(
     from pipeline.run_state import RunWorkspace
     from tools.seedance_api import SeedanceAPI
     _, services = production_services
+    use_test_model('doubao-seedance-2.0-fast')
+    managed = prop in {'Parcel','Baton'}
+    hosted = prop == 'Panel' or managed
+    active = {}
+    if managed:
+        import hashlib
+        from contextlib import contextmanager
+        monkeypatch.setenv('SEEDANCE_PREVIS_HOST','quick_tunnel')
+        @contextmanager
+        def lease(path, sha):
+            assert not active and hashlib.sha256(path.read_bytes()).hexdigest()==sha
+            url = f'https://lease.example.com/{sha}.mp4'
+            active[url] = sha
+            try:
+                yield url
+            finally:
+                active.pop(url)
+        def verify(url, expected):
+            assert active[url] == expected
+        monkeypatch.setattr('tools.previs_tunnel.quick_tunnel', lease)
+        monkeypatch.setattr('pipeline.successor_transport.verify_reference_video_url', verify)
+    elif hosted:
+        import hashlib
+        monkeypatch.setenv('SEEDANCE_PREVIS_PUBLIC_DIR', str(tmp_path))
+        monkeypatch.setenv('SEEDANCE_PREVIS_PUBLIC_URL', 'https://media.example.com/controls')
+        def verify(url, expected):
+            assert url == f'https://media.example.com/controls/{expected}.mp4'
+            assert hashlib.sha256((tmp_path / (expected + '.mp4')).read_bytes()).hexdigest() == expected
+        monkeypatch.setattr('pipeline.successor_transport.verify_reference_video_url', verify)
+    else:
+        monkeypatch.delenv('SEEDANCE_PREVIS_PUBLIC_DIR', raising=False)
+        monkeypatch.delenv('SEEDANCE_PREVIS_PUBLIC_URL', raising=False)
     raw = annotated_story()
     raw['scene_entities'] = [prop, 'Dust']
     raw['story_arc'] = {key: brief + ': ' + result for key in raw['story_arc']}
     for character in raw['characters']:
         character['description'] = 'work clothes, empty hands at entry, no weapons'
+        character['screen_quality'] = 'suspended'
     for index, shot in enumerate(raw['shots']):
         shot.update(visual_description=visual, key_props=[prop, 'Dust'],
                     scene_description='A workshop with a shared table',
@@ -260,6 +294,8 @@ async def test_formal_fast_chain_reaches_real_sdk_payload_and_export(
             else:
                 value['observed_end_state'] = state
         elif 'observed_state' in json.loads(content):
+            for i, key in enumerate(value.get('motion_keys', {}).values()):
+                key.update(travel=[1,0] if i==0 else [0,1],gesture=[1,-1],settle=[0,1])
             value['entry_action'] = f'continues the observed {prop} movement through the shared workspace'
             if 'entry_visible_result' in value:
                 value['entry_visible_result'] = f'{prop} remains within reach of the receiver'
@@ -279,6 +315,8 @@ async def test_formal_fast_chain_reaches_real_sdk_payload_and_export(
         return response
     monkeypatch.setattr(services, 'create', annotated_create)
     def create_task(**kwargs):
+        if managed and services.submissions:
+            assert any(x.get('video_url',{}).get('url') in active for x in kwargs['content'])
         services.submissions.append(kwargs)
         return SimpleNamespace(id=f'offline-{len(services.submissions)}')
     def get_task(*, task_id):
@@ -288,7 +326,8 @@ async def test_formal_fast_chain_reaches_real_sdk_payload_and_export(
         create=create_task, get=get_task)))
     api.download_video = services.download_video
     monkeypatch.setattr('pipeline.generator.SeedanceAPI', lambda: api)
-    pipeline = VideoPipeline(resolution='720p', platforms=['youtube'], paid_take_budget=3, take_policy='single_pass')
+    pipeline = VideoPipeline(resolution='720p', platforms=['youtube'], paid_take_budget=3, take_policy='single_pass',
+                             delivery_mode='normal' if prop in {'Letter','Baton'} else 'reviewed')
     output = await pipeline.run(brief)
     assert Path(output).is_file()
     assert len(services.author.calls) == 5 and len(services.submissions) == 3
@@ -302,16 +341,47 @@ async def test_formal_fast_chain_reaches_real_sdk_payload_and_export(
         if index:
             videos = [item for item in references if item['type'] == 'video_url']
             diagrams = [item for item in references if item['type'] == 'image_url']
-            assert videos and len(diagrams) == 1
+            from tools.match_previs import guide_uri
+            continuation = json.loads((pipeline.workspace/'continuations'/f'shot_{index+1:03d}.json').read_text())
+            match = continuation['execution_shot']['motion_match']
+            has_motion = bool(match['measurement']['tracks'] or match.get('events'))
+            assert videos and diagrams
+            control = continuation['execution_shot'].get('successor_previs')
+            assert control and all(b['actor'] in control['score']['bodies'] for b in control['score']['beats'])
+            assert continuation['execution_shot']['production_slot']['performance_team']=='action'
+            assert any(b.get('performance_bias')==[2,-1] for b in control['score']['beats'])
+            if not hosted:
+                assert len(diagrams) == 1 + int(has_motion)
+                assert diagrams[0]['image_url']['url'].startswith('data:image/png;base64,')
+                assert diagrams[-1]['image_url']['url'] != guide_uri(match)
+                assert '按时间排列的走位' in text
+                assert videos[-1]['video_url']['url'].startswith('https://example.com/offline-')
             assert all(item['role'] == 'reference_video' for item in videos)
-            assert all(item['video_url']['url'].startswith('https://example.com/offline-') for item in videos)
-            assert diagrams[0]['role'] == 'reference_image'
-            assert diagrams[0]['image_url']['url'].startswith('data:image/png;base64,')
+            if hosted and control:
+                assert len(videos)==1 and not active
+                assert videos[0]['video_url']['url'] == (
+                    f"https://lease.example.com/{control['sha256']}.mp4" if managed else control['url'])
+                assert control['score']['scene_plate']['source_sha256']==continuation['input']['tail_sha256']
+                from pipeline.provider_materials import _read
+                stored=_read(pipeline.workspace/'submission_requests'/f'shot_{index+1:03d}_attempt_001.json')
+                bindings=stored['provenance']['provider_materials']['bindings']
+                assert stored['reference_videos']==[control['sha256']]
+                assert {b.get('media_label',b['label']) for b in bindings}=={
+                    f'图片{n+1}' for n in range(len(diagrams))}
+                import base64, hashlib
+                for binding in bindings:
+                    if binding.get('usage'):
+                        ref=diagrams[int(binding['media_label'][2:])-1]
+                        payload=base64.b64decode(ref['image_url']['url'].split(',',1)[1],validate=True)
+                        assert hashlib.sha256(payload).hexdigest()==binding['wire_sha256']
+                assert any(b.get('usage') in ('official_tail','selected_state') for b in bindings)
+            assert all(ref['role']=='reference_image' for ref in diagrams)
+            assert any(ref['image_url']['url'].startswith('data:image/png;base64,') for ref in diagrams)
             assert 'SPATIAL GUIDE' in text
         else:
             assert not references
     for context in services.entries:
-        assert context['version'] == 'observed-entry-v14-spatial-observation'
+        assert context['version'] == 'observed-entry-v19-scene-performance'
         assert len(context['temporal_evidence']['sources'][0]['frames']) == 9
         assert f'{prop}: {result}' in context['observed_state']['prop_state']
         assert f'{prop} continues toward the receiver' in context['observed_state']['open_motion']

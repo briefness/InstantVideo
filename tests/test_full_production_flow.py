@@ -93,6 +93,10 @@ class ProductionServices:
                 # 明确不可定位，不能以成功流程替身冒充真实视觉识别。
                 result['spatial_guidance'] = (dict.fromkeys(spatial['entities'])
                     if spatial['version'] == 'observed-layout-v1' else [])
+            if context.get('performance_beats'):
+                from pipeline.successor_previs import CHANNELS
+                result['motion_keys'] = {f'b{i+1}':{k:[0,0] for k in CHANNELS}
+                                         for i in range(len(context['performance_beats']))}
             if context.get('camera_view'):
                 result['view_window'] = None
             if not context.get('entry_result_bound', context['version'] == 'observed-entry-v5-bound-results'):

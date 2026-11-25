@@ -174,10 +174,28 @@ def observation_properties(properties: dict, catalog: dict, sample_count: int) -
     return result
 
 
-def decode_observations(value: dict, catalog: dict, schema: dict, sample_count: int) -> dict:
+def decode_observations(value: dict, catalog: dict, schema: dict, sample_count: int, *,
+                        advisory=frozenset()) -> dict:
     """只做来源校验与确定性派生，不从旧否决文本猜测新观察。"""
     if not isinstance(value, dict) or set(value) != set(schema['properties']):
         raise ValueError('观察字段与当前协议不符；不接受独立的总判定或重复终态')
+    timing = schema['properties'].get('action_event_evidence', {}).get('items', {}).get('properties', {})
+    if 'sampled_timing' in timing:
+        from pipeline.sampled_timing import timing_shape_issues
+        events = value.get('action_event_evidence')
+        if not isinstance(events, list) or any(not isinstance(event, dict) for event in events):
+            raise ValueError('时间观察事件列表无效')
+        sampled = timing['sampled_timing'].get('properties', {})
+        if 'activity_samples' in sampled and 'active_sample_runs' not in sampled:
+            observation = 'sample-indices-v2'
+        elif 'active_sample_runs' in sampled and 'activity_samples' not in sampled:
+            observation = 'sample-indices-v1'
+        else:
+            raise ValueError('采样观察协议无法从当前响应结构唯一确定')
+        issues = [issue for event in events
+                  for issue in timing_shape_issues(event, sample_count, observation=observation)]
+        if issues:
+            raise ValueError('；'.join(issues))
     criteria = catalog['criteria']
     raw = value.get('observations')
     if not isinstance(raw, dict) or set(raw) != set(observation_criteria(catalog)):
@@ -225,16 +243,21 @@ def decode_observations(value: dict, catalog: dict, schema: dict, sample_count: 
     result = deepcopy(value)
     for key in ('observations', 'end_state_sources', 'end_state_context', 'terminal_observation'):
         result.pop(key, None)
-    failed = [k for k, w in observations.items() if w.status == 'violated' and criteria[k]['kind'] != 'realization']
+    failed = [k for k, w in observations.items()
+              if (w.status == 'violated' or k in advisory and w.status == 'unknown')
+              and criteria[k]['kind'] != 'realization']
     result.update(accepted=not failed, primary_action_completed=not failed,
                   narrative_state_change_valid=not failed, observed_end_state=state,
-                  failure_reason='; '.join(f'{k}: {observations[k].observation}' for k in failed))
+                  failure_reason='; '.join(f'{k}: ' + ('观察未能确认。' if observations[k].status == 'unknown' else '')
+                                           + observations[k].observation for k in failed))
     # 边界判断与动作完成分开，但所有必要问题都必须通过同源事实核对。
     domains = {'continuity': 'boundary_continuity_valid', 'camera': 'composition_change_valid'}
     for key, criterion in criteria.items():
         if criterion.get('domain') in domains:
             field = domains[criterion['domain']]
-            result[field] = (False if observations[key].status == 'violated' else result.get(field, True))
+            result[field] = False if key in failed else result.get(field, True)
+            if key in advisory and field in value and value[field] is None:
+                result[field] = False
     action_failed = [k for k in failed if criteria[k].get('domain') not in domains]
     result['primary_action_completed'] = not action_failed
     result['narrative_state_change_valid'] = not action_failed
@@ -255,5 +278,7 @@ def decode_observations(value: dict, catalog: dict, schema: dict, sample_count: 
         from jsonschema import Draft202012Validator
         if not Draft202012Validator(schema).is_valid(value):
             raise ValueError('观察响应结构与当前协议不符')
-        raise ObservationUncertaintyError(unresolved)
+        blocking = [k for k in unresolved if k not in advisory]
+        if blocking:
+            raise ObservationUncertaintyError(blocking)
     return result

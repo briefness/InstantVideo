@@ -11,9 +11,11 @@ import config
 from pipeline.action_results import SceneChangeSpec, scene_change_issues
 from pipeline.motion_timing import MotionTimingSpec
 from pipeline.creative_direction import CreativeDirectionSpec
+from pipeline.film_crew import CrewMode, MotionQuality, PerformanceTeam
 from pipeline.completion_intent import CompletionIntent, CompletionGoal
 from pipeline.action_vocabulary import Activity, ResponseKind
-from pipeline.intent_evidence import Evidence, RequiredEvidence, evidence_grounded, has_evidence
+from pipeline.intent_evidence import (Evidence, RequiredEvidence, duration_evidence_supports,
+                                      evidence_grounded, has_evidence)
 from pipeline.production_shape import DurationLimitsSpec
 
 
@@ -128,6 +130,14 @@ class CharacterSpec(BaseModel):
 
     name: str = Field(min_length=1)
     description: str = ""
+    screen_quality: MotionQuality | None = None
+
+    @model_serializer(mode='wrap')
+    def preserve_character(self,handler):
+        data = handler(self)
+        if self.screen_quality is None:
+            data.pop('screen_quality',None)
+        return data
     mobility: Literal[
         "unspecified", "bipedal", "quadruped", "tracked", "wheeled",
         "flying", "stationary", "other",
@@ -258,6 +268,10 @@ class InteractionGeometrySpec(BaseModel):
         if label in {"none", "no effect", "non causal"}:
             return "none"
         if any(marker in label for marker in (
+            "aftermath", "result", "resolution", "payoff", "resolved"
+        )):
+            return "aftermath"
+        if any(marker in label for marker in (
             "setup", "prepare", "preparation", "aim", "target", "charge", "trigger"
         )):
             return "setup"
@@ -265,10 +279,6 @@ class InteractionGeometrySpec(BaseModel):
             "active", "fire", "impact", "contact", "peak", "attack"
         )):
             return "active"
-        if any(marker in label for marker in (
-            "aftermath", "result", "resolution", "payoff", "resolved"
-        )):
-            return "aftermath"
         return "unspecified"
 
     @field_validator("outcome_scope", mode="before")
@@ -349,6 +359,13 @@ class NarrativeBeatSpec(BaseModel):
         return "progress"
 
 
+class InteractionDurationRequirement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    seconds: float = Field(gt=0, le=600, allow_inf_nan=False)
+    mode: Literal['continuous', 'cumulative']
+    evidence: RequiredEvidence
+
+
 class DirectorIntentSpec(BaseModel):
     """Frozen semantic reading with evidence from the unmodified user request."""
 
@@ -365,6 +382,7 @@ class DirectorIntentSpec(BaseModel):
     requested_duration_seconds: int | None = Field(default=None, strict=True, ge=4, le=600)
     duration_evidence: RequiredEvidence | None = None
     duration_mode: Literal['exact', 'approximate'] | None = None
+    interaction_duration_requirement: InteractionDurationRequirement | None = None
     requested_shot_count: int | None = Field(default=None, strict=True, ge=1, le=150)
     shot_count_evidence: RequiredEvidence | None = None
     motion_timing: MotionTimingSpec | None = None
@@ -378,7 +396,7 @@ class DirectorIntentSpec(BaseModel):
     @model_serializer(mode='wrap')
     def serialize_intent(self, handler):
         data = handler(self)
-        for name in ('motion_timing', 'style_input', 'creative_direction', 'authoring_protocol', 'completion_goals', 'duration_mode'):
+        for name in ('motion_timing', 'style_input', 'creative_direction', 'authoring_protocol', 'completion_goals', 'duration_mode', 'interaction_duration_requirement'):
             if data.get(name) is None:
                 data.pop(name, None)
         return data
@@ -393,12 +411,23 @@ class DirectorIntentSpec(BaseModel):
             raise ValueError('创作方向必须逐字引用用户需求或风格输入')
         if self.motion_timing and not evidence_grounded(self.motion_timing.evidence, self.source_request):
             raise ValueError('动作速度要求必须逐字引用用户原文')
+        if self.interaction_duration_requirement and not evidence_grounded(self.interaction_duration_requirement.evidence, self.source_request):
+            raise ValueError('交互时长要求必须逐字引用用户原文')
+        if (self.interaction_duration_requirement
+                and not duration_evidence_supports(
+                    self.interaction_duration_requirement.evidence,
+                    self.interaction_duration_requirement.seconds)):
+            raise ValueError('交互时长数值必须与引用原文中的明确秒数或分钟数一致')
         for value, evidence in ((self.requested_duration_seconds, self.duration_evidence),
                                 (self.requested_shot_count, self.shot_count_evidence)):
             if (value is None) != (evidence is None):
                 raise ValueError('时长或段数要求与原文依据必须成对提供')
             if evidence is not None and not evidence_grounded(evidence, self.source_request):
                 raise ValueError('时长或段数要求必须逐字引用原文')
+        if (self.requested_duration_seconds is not None
+                and not duration_evidence_supports(
+                    self.duration_evidence, self.requested_duration_seconds)):
+            raise ValueError('全片时长数值必须与引用原文中的明确秒数或分钟数一致')
         if not evidence_grounded(self.intent_evidence, self.source_request):
             raise ValueError("意图依据必须逐字引用用户原文")
         if self.pacing == "dense" and self.content_focus != "action":
@@ -417,6 +446,7 @@ class DirectorIntentSpec(BaseModel):
 
 
 class ProductionSlotSpec(BaseModel):
+    performance_team: PerformanceTeam | None = None
     model_config = ConfigDict(extra="forbid")
 
     shot_id: int = Field(gt=0)
@@ -437,6 +467,7 @@ class ProductionSlotSpec(BaseModel):
     choreography: Literal["exact", "flexible"] | None = None
     creative_brief: str | None = Field(default=None, max_length=16000)
     authoring_protocol: Literal['scene-units-v1'] | None = None
+    duration_evidence_sampling: Literal['edit-boundaries-v1'] | None = None
     motion_timing: MotionTimingSpec | None = None
     creative_direction: CreativeDirectionSpec | None = None
     coverage_roles: list[
@@ -454,7 +485,8 @@ class ProductionSlotSpec(BaseModel):
     @model_serializer(mode='wrap')
     def serialize_slot(self, handler):
         data = handler(self)
-        for name in ('motion_timing', 'creative_direction', 'authoring_protocol'):
+        for name in ('motion_timing', 'creative_direction', 'authoring_protocol',
+                     'duration_evidence_sampling', 'performance_team'):
             if data.get(name) is None:
                 data.pop(name, None)
         return data
@@ -462,9 +494,11 @@ class ProductionSlotSpec(BaseModel):
 
 class ProductionPlanSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    performance_team: PerformanceTeam | None = None
 
     version: Literal["production-plan-v1", "production-plan-v2-short-payoff", "production-plan-v3-intent-timing", "production-plan-v4-events", "production-plan-v5-payoff-events", "production-plan-v6-performance", "production-plan-v7-film-rhythm", "production-plan-v8-request-shape"]
     min_interaction_seconds: float | None = Field(default=None, ge=0, strict=True, allow_inf_nan=False)
+    interaction_duration_requirement: InteractionDurationRequirement | None = None
     director_intent: DirectorIntentSpec | None = None
     content_focus: Literal["balanced", "action", "product"]
     target_duration: int = Field(gt=0)
@@ -478,6 +512,10 @@ class ProductionPlanSpec(BaseModel):
         value = handler(self)
         if self.duration_limits is None:
             value.pop('duration_limits', None)
+        if self.interaction_duration_requirement is None:
+            value.pop('interaction_duration_requirement', None)
+        if self.performance_team is None:
+            value.pop('performance_team',None)
         return value
 
 
@@ -513,6 +551,14 @@ class MotionReferenceSpec(BaseModel):
 
 class ShotSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    performer_qualities: dict[str,MotionQuality] | None = None
+
+    @model_serializer(mode='wrap')
+    def preserve_shot(self,handler):
+        data = handler(self)
+        if self.performer_qualities is None:
+            data.pop('performer_qualities',None)
+        return data
 
     shot_id: int = Field(gt=0)
     motion_reference: MotionReferenceSpec | None = None
@@ -542,6 +588,7 @@ class ShotSpec(BaseModel):
     generation_execution: Literal['local-events-v1', 'local-events-v2', 'scene-instructions-v1', 'scene-instructions-v2'] | None = None
     action_semantics: Literal['authored-v1'] | None = None
     execution_semantics: Literal['intent-bounded-v1'] | None = None
+    timing_observation: Literal['sample-indices-v1', 'sample-indices-v2'] | None = None
     media_selection: Literal['planned-prefix-v1'] | None = None
     continuity_evidence: Literal['temporal-window-v1'] | None = None
     evidence_policy: Literal['witness-decisions-v1', 'grounded-requirements-v2'] | None = None
@@ -784,6 +831,7 @@ class ShotStatus(str, Enum):
 
 class RunOptions(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    crew: CrewMode | None = None
 
     request: str = Field(min_length=1)
     resolution: str = config.DEFAULT_RESOLUTION
@@ -798,10 +846,18 @@ class RunOptions(BaseModel):
     delivery_mode: Literal['reviewed', 'normal', 'preview'] = 'reviewed'
     planning_repair: bool = Field(default=True, strict=True)
     motion_control: Literal["auto", "text_guided", "reference_motion"] = "auto"
+    pregen_anchors: bool | None = None
+    parallel_waves: bool | None = None
 
     @model_serializer(mode="wrap")
     def serialize_options(self, handler):
         data = handler(self)
+        if self.crew is None:
+            data.pop('crew',None)
+        if self.pregen_anchors is None:
+            data.pop('pregen_anchors', None)
+        if self.parallel_waves is None:
+            data.pop('parallel_waves', None)
         # Default mode must keep existing checkpoint hashes and experiment identities.
         if data.get("delivery_mode") == "reviewed":
             data.pop("delivery_mode")
@@ -1001,6 +1057,15 @@ class PaidTakeBudgetState(BaseModel):
     reservations: list[PaidTakeReservation] = Field(default_factory=list)
 
 
+class ShotRevision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    parent_run_id: str
+    storyboard_sha256: str
+    from_shot: int = Field(gt=0)
+    retained: dict[str, dict[str, str]]
+
+
 class RunManifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -1011,9 +1076,12 @@ class RunManifest(BaseModel):
     created_at: str
     updated_at: str
     options: RunOptions
+    revision: ShotRevision | None = None
     paid_take_budget: PaidTakeBudgetState = Field(default_factory=PaidTakeBudgetState)
     shots: dict[str, ShotTaskState] = Field(default_factory=dict)
     final_path: str | None = None
+    edit_fingerprint: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    edit_progress: dict[str, Any] | None = None
     delivery_fingerprint: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$"
     )

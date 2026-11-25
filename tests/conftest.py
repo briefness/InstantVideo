@@ -4,6 +4,12 @@ import pytest
 import config
 
 
+@pytest.fixture(autouse=True)
+def isolated_previs_host(monkeypatch):
+    for key in ('SEEDANCE_PREVIS_HOST','SEEDANCE_PREVIS_PUBLIC_DIR','SEEDANCE_PREVIS_PUBLIC_URL'):
+        monkeypatch.delenv(key, raising=False)
+
+
 @pytest.fixture
 def use_test_model(monkeypatch):
     def select(model):

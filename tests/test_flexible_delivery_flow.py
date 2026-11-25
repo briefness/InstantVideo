@@ -28,8 +28,10 @@ async def test_content_duration_reaches_submission_review_export_and_resume(sche
     sources = []
     for index, seconds in enumerate([5, 6, 6]):
         path = tmp_path/f'flex-{index}.mp4'
+        start = index*7
         subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i',
-            f'testsrc2=s=864x496:r=24:d={seconds+.125}', '-c:v','libx264',
+            f'testsrc2=s=864x496:r=24:d={start+seconds+.125}',
+            '-vf',f'trim=start={start},setpts=PTS-STARTPTS','-c:v','libx264',
             '-preset','ultrafast','-pix_fmt','yuv420p',str(path)], check=True)
         sources.append(path)
     services.sources = sources

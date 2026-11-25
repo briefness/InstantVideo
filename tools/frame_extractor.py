@@ -77,7 +77,8 @@ def extract_frame(video_path: str, output_path: str, timestamp: float = None) ->
         if not ret:
             raise RuntimeError(f"无法从 {video_path} 提取帧 (idx={frame_idx})")
         Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(output_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        if not cv2.imwrite(output_path, frame, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+            raise OSError(f"无法写入提取的帧: {output_path}")
         return output_path
 
     # ─── 智能选帧: 前半段多帧采样 + 清晰度评分 ───
@@ -112,7 +113,8 @@ def extract_frame(video_path: str, output_path: str, timestamp: float = None) ->
           f"最差={min(c[1] for c in candidates):.0f})")
 
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(output_path, best[2], [cv2.IMWRITE_JPEG_QUALITY, 95])
+    if not cv2.imwrite(output_path, best[2], [cv2.IMWRITE_JPEG_QUALITY, 95]):
+        raise OSError(f"无法写入提取的帧: {output_path}")
     return output_path
 
 

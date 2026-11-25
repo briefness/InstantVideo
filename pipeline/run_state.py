@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import fcntl
 import os
+import re
 import tempfile
 import threading
 from contextlib import contextmanager, nullcontext
@@ -48,11 +49,21 @@ def _manifest_transaction(method):
             with self._file_lock(".manifest.lock"):
                 self._reload_manifest()
                 self._in_transaction = True
+                failed = False
                 try:
                     return method(self, *args, **kwargs)
+                except BaseException:
+                    failed = True
+                    raise
                 finally:
                     self._in_transaction = False
-                    self._reload_manifest()
+                    if failed:
+                        try:
+                            self._reload_manifest()
+                        except Exception:
+                            pass
+                    else:
+                        self._reload_manifest()
     return wrapped
 
 
@@ -206,6 +217,32 @@ class RunWorkspace:
             # _save_manifest 的锁与快照校验防止并发写入覆盖最新账本。
             self._save_manifest()
 
+    def update_draft_storyboard(self, storyboard: dict[str, Any]) -> dict[str, Any]:
+        """在尚未提交任何付费视频任务的 planning_ready 草稿阶段修订分镜。"""
+        with self.execution(), self._thread_lock:
+            if (self.manifest.stage != 'planning_ready'
+                    or self.manifest.status != RunStatus.interrupted
+                    or self.manifest.paid_take_budget.reservations
+                    or any(s.provider_task_id or s.pending_task or s.take_history
+                           for s in self.manifest.shots.values())):
+                raise ValueError('只能在未提交任何视频任务的规划草稿阶段编辑分镜')
+            validated = validate_storyboard(storyboard)
+            from pipeline.storyboard import _apply_coverage_defaults
+
+            _apply_coverage_defaults(validated["shots"])
+            validated = validate_storyboard(validated)
+            self._atomic_write_json(self.path / STORYBOARD_FILENAME, validated)
+            existing_shots = self.manifest.shots
+            self.manifest.shots = {
+                str(shot["shot_id"]): existing_shots.get(
+                    str(shot["shot_id"]), ShotTaskState(shot_id=shot["shot_id"])
+                )
+                for shot in validated["shots"]
+            }
+            self.manifest.paid_take_budget.estimated_takes = len(validated["shots"])
+            self._save_manifest()
+            return validated
+
     @property
     def options(self) -> RunOptions:
         return self.manifest.options
@@ -229,8 +266,10 @@ class RunWorkspace:
         _apply_coverage_defaults(validated["shots"])
         if not include_observations:
             return validate_storyboard(validated)
+        with self._thread_lock:
+            shots_snapshot = dict(self.manifest.shots)
         for shot in validated["shots"]:
-            state = self.manifest.shots.get(str(shot["shot_id"]))
+            state = shots_snapshot.get(str(shot["shot_id"]))
             if not state:
                 continue
             canonical = _canonical_take(state)
@@ -275,6 +314,9 @@ class RunWorkspace:
         ]
         limit = self.options.paid_take_budget
         policy = self.options.take_policy
+        revision = self.manifest.revision
+        if revision and str(shot_id) in revision.retained:
+            raise PaidTakeBudgetExhaustedError('本轮保留的已验收镜头不能重新提交')
         if policy != 'legacy':
             if str(shot_id) not in self.manifest.shots:
                 raise ValueError('提交的镜头不在冻结生产计划内')
@@ -499,7 +541,14 @@ class RunWorkspace:
         self.manifest.shots[key] = ShotTaskState(
             shot_id=shot_id,
             status=ShotStatus(status),
-            provider_task_id=provider_task_id,
+            provider_task_id=(
+                provider_task_id
+                or (
+                    previous.provider_task_id
+                    if previous and status == ShotStatus.success.value
+                    else None
+                )
+            ),
             pending_task=pending_task,
             provider_error_type=provider_error_type,
             provider_error_code=provider_error_code,
@@ -570,30 +619,64 @@ class RunWorkspace:
 
     def ensure_recoverable_submissions(self) -> None:
         """没有任务身份或镜头提交记录的占用不能被当作可重新生成的失败。"""
+        for state in self.manifest.shots.values():
+            self._missing_accepted_task(state)
         for reservation in self.manifest.paid_take_budget.reservations:
             state = self.manifest.shots.get(str(reservation.shot_id))
-            if reservation.status == "reserved" or (
-                reservation.status == "submitted" and (
-                    state is None or not reservation.provider_task_id
-                    or state.provider_task_id != reservation.provider_task_id
-                )
-            ):
+            unresolved_submission = (reservation.status == "reserved" or (
+                reservation.status == "submitted" and (state is None or not reservation.provider_task_id
+                or state.provider_task_id != reservation.provider_task_id)))
+            if unresolved_submission:
                 raise RuntimeError(
                     f"Shot {reservation.shot_id} 的提交结果尚未确认；"
                     "已保留预算占用，须核对原任务后恢复，不能自动重新生成。"
                 )
 
+    def _missing_accepted_task(self, state):
+        if state.status != ShotStatus.success:
+            return None
+        take = _canonical_take(state) or state
+        local = self._resolve_artifact(take.local_path)
+        if local and Path(local).is_file() and Path(local).stat().st_size:
+            return None
+        from pipeline.sealed_receipt import read_sealed_json, receipt_path
+        message = f'镜头 {state.shot_id} 的已验收原片缺失，无法核对原任务及其指纹，已停止恢复'
+        if not local:
+            raise RuntimeError(message)
+        try:
+            provenance = read_sealed_json(receipt_path(local))
+            descriptor = PendingTaskDescriptor(task_id=state.provider_task_id, prompt_profile=state.prompt_profile,
+                prompt_fingerprint=take.prompt_fingerprint, compiled_contract_version=take.compiled_contract_version,
+                compiled_contract_fingerprint=take.compiled_contract_fingerprint)
+            if (provenance.get('task_id') != descriptor.task_id
+                    or not re.fullmatch('[0-9a-f]{64}', provenance.get('video_sha256') or '')):
+                raise ValueError('原任务与收据不一致')
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            raise RuntimeError(message) from exc
+        return {**descriptor.model_dump(mode='json'), 'resume_from': 'provider_result',
+                'recovery_reason': 'accepted_local_media_missing'}
+
     def resumable_pending_tasks(self) -> dict[int, dict[str, Any]]:
-        """Return only fully identified submissions that may be polled safely."""
-        return {
-            state.shot_id: {
-                **state.pending_task.model_dump(mode="json"),
-                **({'resume_from': 'provider_result'}
-                   if state.provider_error_locus == 'local_processing' else {}),
-            }
-            for state in self.manifest.shots.values()
-            if state.status == ShotStatus.running and state.pending_task is not None
-        }
+        """Return fully identified work without authorizing another submission."""
+        pending = {}
+        for state in self.manifest.shots.values():
+            if state.status == ShotStatus.running and state.pending_task is not None:
+                descriptor = state.pending_task.model_dump(mode="json")
+                if state.provider_error_locus == 'local_processing':
+                    local = self._resolve_artifact(state.local_path)
+                    receipt = (Path(local).with_name(Path(local).stem + '_provider_output.json')
+                               if local else None)
+                    descriptor['resume_from'] = (
+                        'local_result' if local and Path(local).is_file()
+                        and receipt and receipt.is_file() else 'provider_result')
+                pending[state.shot_id] = descriptor
+                continue
+            # A successful ledger entry whose canonical bytes disappeared is not
+            # a cache miss. Recover the known task; never fall through to a new Take.
+            recovery = self._missing_accepted_task(state)
+            if recovery:
+                pending[state.shot_id] = recovery
+        return pending
 
     def unresolved_legacy_provider_tasks(self) -> dict[int, str]:
         """Return old running submissions that lack immutable poll provenance.
@@ -676,9 +759,10 @@ class RunWorkspace:
                     or not review_warnings):
                 raise ValueError('正常模式的带警告素材与运行模式或审查记录不一致')
             local_path = self._resolve_artifact(local_value)
-            if not local_path or not Path(local_path).is_file():
+            if not local_path or not Path(local_path).is_file() or not Path(local_path).stat().st_size:
                 continue
             accepted[state.shot_id] = {
+                "provider_task_id": state.provider_task_id,
                 "local_path": local_path,
                 "last_frame_url": self._resolve_artifact(last_frame_value),
                 "quality_score": quality_score,
@@ -706,6 +790,9 @@ class RunWorkspace:
                     for attempt in state.prompt_attempts
                 ],
             }
+        if self.manifest.revision:
+            from pipeline.shot_revision import verify_retained
+            verify_retained(self, accepted)
         return accepted
 
     @_manifest_transaction
@@ -738,13 +825,29 @@ class RunWorkspace:
         return str(path) if path.is_file() and path.stat().st_size > 0 else None
 
     @_manifest_transaction
+    def bind_edit(self, fingerprint: str) -> None:
+        if self.manifest.edit_fingerprint not in (None, fingerprint):
+            raise ValueError('剪辑输入已冻结，不能替换已验收素材')
+        self.manifest.edit_fingerprint = fingerprint
+        self.manifest.stage = 'postprocessing'
+        self.manifest.status = RunStatus.running
+        self._save_manifest()
+
+    @_manifest_transaction
+    def record_edit_step(self, name: str, entry: dict) -> None:
+        if not self.manifest.edit_fingerprint:
+            raise ValueError('缺少冻结剪辑输入')
+        self.manifest.edit_progress = {**(self.manifest.edit_progress or {}), name: entry}
+        self._save_manifest()
+
+    @_manifest_transaction
     def bind_delivery(self, fingerprint: str, *, base: dict[str, Any] | None = None) -> None:
         """已验收母版的交付身份不可由后续导出或恢复替换。"""
         if self.manifest.delivery_fingerprint not in (None, fingerprint):
             raise ValueError("交付母版身份已变化；不能覆盖已有成片记录")
         if base is not None:
-            from pipeline.delivery import _digest
-            if _digest(base) != fingerprint:
+            from pipeline.fs_utils import sha256_json
+            if sha256_json(base) != fingerprint:
                 raise ValueError("交付母版内容与身份不一致")
             if self.manifest.delivery_base not in (None, base):
                 raise ValueError("交付母版记录不可更改")
@@ -785,18 +888,5 @@ class RunWorkspace:
 
     @staticmethod
     def _atomic_write_json(path: Path, data: Any) -> None:
-        fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=False, indent=2, default=str)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(name, path)
-            # 文件内容与目录中的替换记录都落盘后，才允许调用方提交远端任务。
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        from pipeline.fs_utils import atomic_write_json
+        atomic_write_json(path, data)

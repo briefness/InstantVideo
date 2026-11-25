@@ -83,7 +83,7 @@ def test_schema_represents_speed_separately_from_density_and_grounded_multisente
     legacy = story['production_plan']['director_intent']
     raw = {k: deepcopy(v) for k, v in legacy.items() if k not in {'source_request', 'choreography'}}
     raw.update(intent_evidence='动作快速连续。', ending_requirement='', ending_evidence='',
-               completion_goals=[{'goal': '动作快速连续。', 'basis': 'user', 'evidence': '动作快速连续。'}],
+               completion_goals=[{'goal': '动作快速连续。', 'basis': 'user', 'evidence': '动作快速连续。', 'review_scope':'shot'}],
                creative_direction=None,
                requested_duration_seconds=None, duration_evidence=None, duration_mode='approximate',
                requested_shot_count=None, shot_count_evidence=None,

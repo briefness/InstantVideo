@@ -34,19 +34,24 @@ class ViewServices(CapturedGoalServices):
 
 
 @pytest.mark.asyncio
-async def test_latest_raw_creation_to_four_segments_with_executed_view_and_no_duplicate_resume(tmp_path, monkeypatch):
+@pytest.mark.parametrize('replay', [False, True])
+async def test_latest_raw_creation_to_four_segments_with_executed_view_and_no_duplicate_resume(tmp_path, monkeypatch, replay):
     _, captured = capture()
     story, review = captured['storyboard.json'], captured['planning_semantic_review.json']
     names = ['planning_intent_response.json', 'planning_identity_response.json',
              *(f'planning_shot_{i:03d}_response.json' for i in range(1, 5))]
     values = [json.loads(captured[n]['content']) for n in names]
     original = deepcopy((values, review, story))
-    source = tmp_path / 'offline-pattern.mp4'
     dimensions = config.SEEDANCE_OUTPUT_DIMENSIONS['480p']['16:9'].replace(':', 'x')
-    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
-        f'testsrc2=s={dimensions}:r=24:d=6.125', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6.125',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(source)], check=True)
-    services = ViewServices([source] * 4, Responses(*values), verdict=review['verdict'])
+    sources = []
+    for i in range(1 if replay else 4):
+        source = tmp_path / f'offline-pattern-{i}.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+            f'testsrc2=s={dimensions}:r=24:d={6.125+i*7}', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6.125',
+            '-vf', f'trim=start={i*7},setpts=PTS-STARTPTS',
+            '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(source)], check=True)
+        sources.append(source)
+    services = ViewServices(sources * 4 if replay else sources, Responses(*values), verdict=review['verdict'])
     for module in ('storyboard', 'planning_review', 'continuation', 'semantic_review', 'scene_binding'):
         monkeypatch.setattr(f'pipeline.{module}.OpenAI', lambda **_: services)
     monkeypatch.setattr('pipeline.generator.SeedanceAPI', lambda: services)
@@ -56,6 +61,13 @@ async def test_latest_raw_creation_to_four_segments_with_executed_view_and_no_du
     intent = story['production_plan']['director_intent']
     pipeline = VideoPipeline(resolution='480p', platforms=['youtube'], planning_repair=False,
         paid_take_budget=4, take_policy='single_pass', style=intent['style_input'])
+    if replay:
+        with pytest.raises(RuntimeError, match='Shot 2'):
+            await pipeline.run(intent['source_request'])
+        assert len(services.submissions) == 2
+        assert not (pipeline.workspace / 'final.mp4').exists()
+        assert (values, review, story) == original
+        return
     output = await pipeline.run(intent['source_request'])
     assert (values, review, story) == original
     assert len(services.author.calls) == 6 and len(services.planning) == 1

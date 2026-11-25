@@ -19,21 +19,26 @@ class CompletionGoal(BaseModel):
     goal: str = Field(min_length=1, max_length=1600)
     basis: Literal['user', 'story']
     evidence: RequiredEvidence
+    review_scope: Literal['shot', 'cut', 'film'] | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 GOAL_INSTRUCTION = '''completion_goals在任何分镜产生之前定义影片的可观察目标，按叙事顺序列出。
+review_scope标明证明完整要求至少需要什么画面：shot为一个镜内可见的事件，cut为具体接缝两侧的关系，film为整片的顺序、持续性或全局约束。与拍摄分工分开填写。不同证据范围的要求分项保留。
 每项包含goal、basis(user/story)、evidence(选择原需求目录的一个或多个来源地址)。user覆盖明确事件、结果、指定动作方法；story只补充实现主题所需的最少叙事功能。
 目标描述观众必须看到什么发生、谁受到什么影响；不设计左右手、眼神路线、站姿、镜头内停留等表演实现，除非用户明确指定。
+用户明确指定的景别、机位或切换效果也须绑定原文为独立目标，选择能验证它的shot、cut或film范围；导演自行选择的拍摄方法保留在分镜设计中。
 不要把一整段剧情塞进一个目标，也不要把一种表演拆成多个要求。场景、人物、禁止项、风格和播放速度仍由原需求及已有字段完整保留。
 只有氛围、展示或抽象主题时，也描述它最少需要呈现的可观察内容，不强加冲突、交互或结局。不得按镜头数复制目标。
 '''
 
 
-def source_goals(storyboard: dict) -> dict:
+def source_goals(storyboard: dict, *, for_review: bool = False) -> dict:
     intent = (storyboard.get('production_plan') or {}).get('director_intent') or {}
-    if intent.get('authoring_protocol') != 'scene-units-v1':
-        return {}  # 精确编舞和参考复现继续使用其原始执行权威。
     values = intent.get('completion_goals')
+    if intent.get('authoring_protocol') != 'scene-units-v1':
+        if not for_review or not isinstance(values, list) or not any(
+                isinstance(v, dict) and v.get('review_scope') in ('cut','film') for v in values):
+            return {}  # 精确编舞保持原有动作权威，只单独提取明确声明的剪辑目标。
     if values is None:
         return {}
     if not isinstance(values, list) or not 1 <= len(values) <= 150:

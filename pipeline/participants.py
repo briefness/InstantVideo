@@ -121,7 +121,7 @@ def canonical_target_id(
 def _entity_tokens(value: object) -> set[str]:
     spaced = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", str(value))
     tokens = set()
-    for token in re.findall(r"[A-Za-z0-9]+", spaced):
+    for token in re.findall(r"[A-Za-z0-9]+|[\u4e00-\u9fff]+", spaced):
         token = token.casefold()
         variants = {token}
         if token.endswith("ies") and len(token) > 4:

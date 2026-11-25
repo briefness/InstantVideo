@@ -40,8 +40,10 @@ def main():
         print()
 
     # 保存完整 JSON
-    out_path = "output/test_storyboard.json"
-    with open(out_path, "w", encoding="utf-8") as f:
+    from pathlib import Path
+    out_path = Path("output/test_storyboard.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as f:
         json.dump(storyboard, f, ensure_ascii=False, indent=2)
     print(f"💾 完整 JSON 已保存: {out_path}")
 

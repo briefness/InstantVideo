@@ -3,6 +3,23 @@ import pytest
 from pipeline.production_plan import build_production_plan
 from pipeline.run_state import RunWorkspace, PaidTakeBudgetExhaustedError
 from pipeline.models import RunOptions
+from pipeline.film_rhythm import _longest_run
+
+
+def test_continuous_requirement_crosses_three_hard_cuts_at_seventeen_seconds():
+    # Four retained 6s clips touch at hard cuts: one 18s run, not a sum of gaps.
+    intervals = [(0., 6.), (6., 12.), (12., 18.)]
+    assert _longest_run(intervals) == pytest.approx(18.)
+    assert _longest_run(intervals) >= 17.
+
+
+def test_continuous_requirement_rejects_fragments_unknown_gaps_and_overlap_double_counting():
+    # Cargo handoff fragments have the same 18s total but no 17s uninterrupted run.
+    assert _longest_run([(0., 6.), (7., 13.), (14., 20.)]) == pytest.approx(6.)
+    # An unknown one-second edit gap cannot be silently bridged.
+    assert _longest_run([(0., 9.), (10., 18.)]) == pytest.approx(9.)
+    # A dissolve overlap maps onto one timeline; it cannot inflate 12s to 14s.
+    assert _longest_run([(0., 6.), (4., 10.)]) == pytest.approx(10.)
 
 
 @pytest.mark.parametrize('focus,brief,duration', [

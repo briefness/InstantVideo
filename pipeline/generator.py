@@ -13,8 +13,11 @@ from typing import Optional
 
 import config
 from pipeline.continuation import prepare_continuation
+from contextlib import ExitStack
+from pipeline.successor_transport import submission_materials, video_fingerprints
 from pipeline.presentation_media import ensure_presentation, resolve_presentation, source_box
 from pipeline.visual_assets import prepare_identity_assets, identity_reference_bindings
+from pipeline.identity_observations import IdentityObservations
 from tools.seedance_api import (
     SeedanceAPI,
     GenerationResult,
@@ -30,10 +33,10 @@ from pipeline.storyboard import (
 )
 from pipeline.production_plan import reference_policy
 from pipeline.reference_binding import resolve_image_references, observed_start_state
-from pipeline.provider_operation import execution_intent
+from pipeline.provider_operation import execution_intent, render_cast
 from pipeline.provider_materials import (
     capture_output, bind_derivation, derivation_path, material_plan, material_prompt, plan_evidence,
-    record_request, move_original,
+    record_request, move_original, receipt_path,
 )
 from pipeline.participants import visible_character_names
 from pipeline.causality import ACTION_CONTRACT_VERSION, compile_action_contract
@@ -126,6 +129,12 @@ class ProgressPersistenceError(RuntimeError):
     """Run state could not be persisted; continuing could duplicate paid work."""
 
 
+class SubmissionInspected(GenerationReadinessError):
+    def __init__(self, report):
+        super().__init__('正式请求已核验，停止于付费预留前')
+        self.report = report
+
+
 class VideoGenerator:
     """视频生成引擎 — 角色一致性优先 + 画面衔接"""
 
@@ -143,10 +152,21 @@ class VideoGenerator:
         check_paid_take: Callable[[int], None] | None = None,
         review_content: bool | None = None,
         review_mode: str | None = None,
+        submission_probe=None,
+        pregen_anchors: bool | None = None,
+        anchor_api: object | None = None,
+        parallel_waves: bool | None = None,
     ):
         if review_mode not in (None, 'strict', 'normal') or (review_mode and review_content is False):
             raise ValueError('审查模式不能与跳过审查同时使用')
         self.review_mode = review_mode
+        self.pregen_anchors = (
+            config.ANCHOR_PREGEN_ENABLED if pregen_anchors is None else bool(pregen_anchors)
+        )
+        self.anchor_api = anchor_api
+        self.parallel_waves = (
+            config.PARALLEL_WAVE_EXECUTION if parallel_waves is None else bool(parallel_waves)
+        )
         self.api = SeedanceAPI()
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -156,6 +176,7 @@ class VideoGenerator:
         self.character_ref_hashes: dict[str, str] = {}  # sha256 → character name
         self.on_progress = on_progress
         self.reserve_paid_take = reserve_paid_take
+        self.submission_probe = submission_probe
         self.check_paid_take = check_paid_take
         self.confirm_paid_take_submission = confirm_paid_take_submission
         self.reconcile_paid_take = reconcile_paid_take
@@ -174,6 +195,8 @@ class VideoGenerator:
             int(shot_id): dict(artifact)
             for shot_id, artifact in (accepted_shot_artifacts or {}).items()
         }
+        self.identity_observations = IdentityObservations(self.output_dir,
+            has_submissions=bool(self.resume_tasks or self.accepted_shot_artifacts or self.resume_task_ids))
         self.semantic_reviewer = (
             SemanticTakeReviewer(
                 self.output_dir, model=config.SEMANTIC_REVIEW_MODEL,
@@ -232,68 +255,132 @@ class VideoGenerator:
         for name, path in prepared_refs.items():
             with Path(path).open('rb') as handle:
                 self.character_ref_hashes[hashlib.file_digest(handle, 'sha256').hexdigest()] = name
-        results: list[ShotResult] = [None] * len(shots)  # type: ignore
-        prev_last_frame: Optional[str] = None
-        prev_shot: Optional[dict] = None
 
-        for idx, shot in enumerate(shots):
-            print(f"\n  🎬 生成 Shot {shot['shot_id']}...")
-            incoming_last_frame = prev_last_frame
-            result = await self._generate_single_shot(
-                shot=shot,
-                prev_last_frame=prev_last_frame,
-                prev_shot=prev_shot,
-                storyboard=storyboard,
+        pregenerated_anchor_ids: set[int] = set()
+        if self.pregen_anchors and self.submission_probe is None:
+            from pipeline.keyframe_anchor import prepare_keyframe_anchors
+
+            print("\n  🖼️ Stage 1.5: 预生成角色定妆锚图与分镜关键帧锚图...")
+            anchor_bundle = await prepare_keyframe_anchors(
+                self.output_dir,
+                storyboard,
+                image_api=self.anchor_api,
             )
-            results[idx] = result
+            for name, path in anchor_bundle.character_anchors.items():
+                if name not in self.character_refs:
+                    self.character_refs[name] = path
+                    with Path(path).open('rb') as handle:
+                        self.character_ref_hashes[hashlib.file_digest(handle, 'sha256').hexdigest()] = name
+            for shot in shots:
+                sid = int(shot["shot_id"])
+                if sid in anchor_bundle.shot_anchors:
+                    shot["_keyframe_anchor_path"] = anchor_bundle.shot_anchors[sid]
+                    pregenerated_anchor_ids.add(sid)
+            print(
+                f"     ✓ 锚图就绪 (角色: {len(anchor_bundle.character_anchors)}, "
+                f"镜头关键帧: {len(anchor_bundle.shot_anchors)}, "
+                f"新生成: {anchor_bundle.generated_count}, 复用缓存: {anchor_bundle.reused_count})"
+            )
 
-            if result.status == "success":
-                provenance = (
-                    self._read_generation_provenance(result.local_path)
-                    if result.local_path else {}
-                )
-                role_argument = (
-                    provenance.get("image_role")
-                    if "image_role" in provenance else _REFERENCE_ROLE_UNSET
-                )
-                result.reference_chain_depth = self._next_reference_depth(
-                    shot,
-                    prev_shot,
-                    incoming_last_frame,
-                    reference_role=role_argument,
-                    reference_fingerprints=provenance.get('reference_fingerprints'),
-                    reference_source_fingerprints=provenance.get('reference_source_fingerprints'),
-                )
-                shot["output_reference_depth"] = result.reference_chain_depth
-                self._notify_progress(result)
-                prev_last_frame = result.last_frame_url
-                if result.observed_end_state:
-                    shot["observed_end_state"] = result.observed_end_state
+        from pipeline.shot_scheduler import plan_shot_waves
 
-                semantic_label = (
-                    "通过" if result.semantic_accepted is True
-                    else "未启用" if result.semantic_accepted is None
-                    else "未通过"
+        waves = plan_shot_waves(
+            shots,
+            pregenerated_characters=self.character_refs.keys(),
+            pregenerated_anchor_shot_ids=pregenerated_anchor_ids,
+            parallel_enabled=self.parallel_waves and self.submission_probe is None,
+        )
+        results: list[ShotResult] = [None] * len(shots)  # type: ignore
+        accepted_last_frames: dict[int, Optional[str]] = {}
+        accepted_prev_shots: dict[int, dict] = {}
+        sem = asyncio.Semaphore(max(1, config.MAX_CONCURRENT_GENERATIONS))
+
+        async def _run_node(node) -> tuple[int, Optional[str], Optional[dict], ShotResult]:
+            idx = node.index
+            shot = shots[idx]
+            incoming_last_frame = accepted_last_frames.get(idx - 1) if idx > 0 else None
+            incoming_prev_shot = accepted_prev_shots.get(idx - 1) if idx > 0 else None
+            if not node.uses_previous_handoff and len(wave) > 1:
+                incoming_last_frame = None
+                incoming_prev_shot = None
+            async with sem:
+                print(f"\n  🎬 生成 Shot {shot['shot_id']}...")
+                res = await self._generate_single_shot(
+                    shot=shot,
+                    prev_last_frame=incoming_last_frame,
+                    prev_shot=incoming_prev_shot,
+                    storyboard=storyboard,
                 )
+            return idx, incoming_last_frame, incoming_prev_shot, res
+
+        for wave_idx, wave in enumerate(waves, start=1):
+            if len(wave) > 1:
+                shot_list = ", ".join(f"Shot {n.shot_id}" for n in wave)
+                print(f"\n  ⚡ Wave {wave_idx}: 并行执行 {len(wave)} 个无依赖镜头 ({shot_list})")
+                outcomes = await asyncio.gather(*(_run_node(node) for node in wave))
+            else:
+                outcomes = [await _run_node(wave[0])]
+
+            pending_result: ShotResult | None = None
+            failed_shot: tuple[int, ShotResult] | None = None
+            for idx, incoming_last_frame, incoming_prev_shot, result in outcomes:
+                shot = shots[idx]
+                results[idx] = result
+
+                if result.status == "success":
+                    provenance = (
+                        self._read_generation_provenance(result.local_path)
+                        if result.local_path else {}
+                    )
+                    role_argument = (
+                        provenance.get("image_role")
+                        if "image_role" in provenance else _REFERENCE_ROLE_UNSET
+                    )
+                    result.reference_chain_depth = self._next_reference_depth(
+                        shot,
+                        incoming_prev_shot,
+                        incoming_last_frame,
+                        reference_role=role_argument,
+                        reference_fingerprints=provenance.get('reference_fingerprints'),
+                        reference_source_fingerprints=provenance.get('reference_source_fingerprints'),
+                    )
+                    shot["output_reference_depth"] = result.reference_chain_depth
+                    self._notify_progress(result)
+                    accepted_last_frames[idx] = result.last_frame_url
+                    if result.observed_end_state:
+                        shot["observed_end_state"] = result.observed_end_state
+
+                    semantic_label = (
+                        "通过" if result.semantic_accepted is True
+                        else "未启用" if result.semantic_accepted is None
+                        else "未通过"
+                    )
+                    print(
+                        f"     ✓ Shot {shot['shot_id']} 完成 (技术质量: {result.technical_quality_score}, "
+                        f"语义验收: {semantic_label}, 模型: {result.model_used})"
+                    )
+                    if shot.get("extract_character_ref") and not self.semantic_reviewer:
+                        await self._extract_character_ref(shot, result.local_path, storyboard)
+                    accepted_prev_shots[idx] = {
+                        **shot,
+                        '_accepted_video_path': resolve_presentation(result.local_path, shot, self.output_dir),
+                    }
+                elif result.status == "running" and pending_result is None:
+                    pending_result = result
+                elif result.status != "success" and failed_shot is None:
+                    failed_shot = (int(shot["shot_id"]), result)
+
+            if pending_result is not None:
                 print(
-                    f"     ✓ 完成 (技术质量: {result.technical_quality_score}, "
-                    f"语义验收: {semantic_label}, 模型: {result.model_used})"
-                )
-                # 提取角色参考帧
-                if shot.get("extract_character_ref") and not self.semantic_reviewer:
-                    await self._extract_character_ref(shot, result.local_path, storyboard)
-                prev_shot = {**shot, '_accepted_video_path':
-                             resolve_presentation(result.local_path, shot, self.output_dir)}
-            elif result.status == "running":
-                print(
-                    f"     ⏸ 远端任务 {result.provider_task_id or 'unknown'} "
+                    f"     ⏸ 远端任务 {pending_result.provider_task_id or 'unknown'} "
                     "状态未决，暂停后续镜头"
                 )
-                raise RemoteTaskPendingError(result, self.output_dir)
-            else:
-                print(f"     ✗ 失败: {result.errors[-1] if result.errors else 'unknown'}")
+                raise RemoteTaskPendingError(pending_result, self.output_dir)
+            if failed_shot is not None:
+                sid, bad = failed_shot
+                print(f"     ✗ 失败: {bad.errors[-1] if bad.errors else 'unknown'}")
                 raise RuntimeError(
-                    f"Shot {shot['shot_id']} 生成失败，已停止后续镜头；"
+                    f"Shot {sid} 生成失败，已停止后续镜头；"
                     "失败镜头不会成为连续性参考"
                 )
 
@@ -406,8 +493,10 @@ class VideoGenerator:
                 and self._has_state_reference(shot, prev_shot, prev_last_frame, expected_refs, expected_role)):
             shot = await asyncio.to_thread(
                 prepare_continuation, shot, prev_shot, prev_last_frame, self.output_dir,
+                cast=storyboard.get('characters',[]),reference_images=expected_refs or (),
                 allow_create=(
-                    shot["shot_id"] not in self.resume_tasks
+                    self.submission_probe is None
+                    and shot["shot_id"] not in self.resume_tasks
                     and shot["shot_id"] not in self.accepted_shot_artifacts
                     and not self._generation_provenance_path(shot["shot_id"]).exists()
                 ),
@@ -436,108 +525,18 @@ class VideoGenerator:
             else None
         ) or None
         restored = self.accepted_shot_artifacts.pop(shot["shot_id"], None)
+        if self.submission_probe is not None and resume_task_id:
+            raise GenerationReadinessError('冻结预检不能接管未结算任务')
         if restored:
-            ensure_motion_lineage(shot, str(restored["local_path"]))
-        if restored and not self._restored_provenance_matches(
-            restored,
-            str(restored["local_path"]), shot, expected_refs, expected_role
-        ):
-            result = ShotResult(
-                shot_id=shot["shot_id"],
-                status="failed",
-                local_path=str(restored["local_path"]),
-                errors=[
-                    "已接受镜头的编译合同、有效提示词或状态参考与当前请求不匹配；"
-                    "必须由当前语义验收器离线复核，且不会在 resume 中隐式提交新的付费生成任务"
-                ],
-                rejection_evidence=pipeline_state_failure_evidence(
-                    "acceptance_context_mismatch"
-                ),
+            return await self._try_restore_accepted_shot(
+                restored=restored,
+                shot=shot,
+                prev_last_frame=prev_last_frame,
+                prev_shot=prev_shot,
+                storyboard=storyboard,
+                expected_refs=expected_refs,
+                expected_role=expected_role,
             )
-            if self.semantic_reviewer and Path(result.local_path).is_file():
-                review = await self._review_rejected_take(
-                    result,
-                    shot,
-                    Path(result.local_path),
-                    previous_frame_path=prev_last_frame,
-                    previous_shot=prev_shot,
-                    storyboard=storyboard,
-                )
-                if review and self._admit_review(result, review, shot, result.local_path, expected_refs, expected_role):
-                    result.status = "success"
-                    result.last_frame_url = self._extract_local_tail_frame(
-                        shot["shot_id"], result.local_path, shot
-                    )
-                    self._register_identity_crops(
-                        shot_id=shot["shot_id"],
-                        video_path=result.local_path,
-                        crop_boxes=review.identity_crop_boxes,
-                        shot=shot,
-                    )
-                    result.recovery_actions.append("offline_revalidate_accepted_take")
-                    result.rejection_evidence = []
-                    result.errors = []
-                    self._notify_progress(result)
-                    return result
-                if review is None:
-                    result.rejection_evidence = technical_failure_evidence()
-                elif not review.accepted:
-                    result.rejection_evidence = semantic_review_failure_evidence(review)
-            self._notify_progress(result)
-            return result
-        if restored:
-            result = ShotResult(
-                shot_id=shot["shot_id"],
-                status="success",
-                local_path=str(restored["local_path"]),
-                last_frame_url=(
-                    str(restored["last_frame_url"])
-                    if restored.get("last_frame_url")
-                    else None
-                ),
-                quality_score=int(restored.get("quality_score", 0)),
-                technical_quality_score=int(
-                    restored.get("technical_quality_score", 0)
-                ),
-                semantic_accepted=restored.get("semantic_accepted"),
-                observed_end_state=dict(restored.get("observed_end_state", {})),
-                model_used=str(restored.get("model_used", "")),
-                resolution_used=str(restored.get("resolution_used", "")),
-                attempts=int(restored.get("attempts", 0)),
-                errors=list(restored.get("errors", [])),
-                provider_error_locus=restored.get("provider_error_locus"),
-                prompt_profile=restored.get("prompt_profile"),
-                prompt_fingerprint=restored.get("prompt_fingerprint"),
-                compiled_contract_version=restored.get("compiled_contract_version"),
-                compiled_contract_fingerprint=restored.get("compiled_contract_fingerprint"),
-                accepted_contract_version=restored.get("accepted_contract_version"),
-                accepted_contract_fingerprint=restored.get("accepted_contract_fingerprint"),
-                semantic_evaluator_version=restored.get("semantic_evaluator_version"),
-                acceptance_policy=restored.get("acceptance_policy"),
-                review_warnings=list(restored.get('review_warnings', [])),
-                recovery_actions=list(restored.get("recovery_actions", [])),
-                prompt_attempts=list(restored.get("prompt_attempts", [])),
-                reference_chain_depth=int(restored.get("reference_chain_depth", 0)),
-            )
-            if not result.last_frame_url or not Path(result.last_frame_url).is_file():
-                result.last_frame_url = self._extract_local_tail_frame(
-                    shot["shot_id"], result.local_path, shot
-                )
-            if self.semantic_reviewer and (result.semantic_accepted is True
-                    or result.acceptance_policy == 'reviewed_with_warnings'):
-                accepted_boxes = self.semantic_reviewer.accepted_identity_crop_boxes(
-                    resolve_presentation(result.local_path, shot, self.output_dir)
-                )
-                if accepted_boxes:
-                    self._register_identity_crops(
-                        shot_id=shot["shot_id"],
-                        video_path=result.local_path,
-                        crop_boxes=accepted_boxes,
-                        shot=shot,
-                    )
-            self._notify_progress(result)
-            print("     ♻️ 恢复已接受镜头，不重新生成或重新判定")
-            return result
 
         result = ShotResult(
             shot_id=shot["shot_id"],
@@ -558,188 +557,42 @@ class VideoGenerator:
             resume_descriptor = None
             result.provider_task_id = None
         semantic_retake_count = len(rejected_takes)
-        if semantic_retake_count >= 2:
-            if self.semantic_reviewer:
-                return await self._reassess_latest_rejected_take(
-                    result,
-                    shot,
-                    rejected_takes[-1],
-                    previous_frame_path=prev_last_frame,
-                    previous_shot=prev_shot,
-                    storyboard=storyboard,
-                    image_urls=expected_refs,
-                    image_role=expected_role,
-                )
-            result.status = "failed"
-            result.errors.append(
-                "语义验收已达到上限（原始 take + 1 次定向重拍），"
-                "必须修改分镜契约后创建新运行"
-            )
-            self._notify_progress(result)
-            return result
-        if semantic_retake_count == 1:
-            if not self.semantic_reviewer:
-                result.status = "failed"
-                result.local_path = str(rejected_takes[0])
-                result.rejection_evidence = pipeline_state_failure_evidence(
-                    "semantic_reviewer_unavailable"
-                )
-                result.errors.append(
-                    "已有 rejected take，但语义验收器未启用；为避免无依据消耗唯一重拍预算，已停止"
-                )
-                self._notify_progress(result)
-                return result
-            review = await self._review_rejected_take(
-                result,
-                shot,
-                rejected_takes[0],
-                previous_frame_path=prev_last_frame,
-                previous_shot=prev_shot,
-                storyboard=storyboard,
-            )
-            if review is None:
-                result.status = "failed"
-                result.rejection_evidence = technical_failure_evidence()
-                self._notify_progress(result)
-                return result
-            if review.accepted:
-                return self._promote_rejected_take(
-                    result,
-                    shot,
-                    rejected_takes[0],
-                    review,
-                    image_urls=expected_refs,
-                    image_role=expected_role,
-                )
-            semantic_failure = (
-                review.failure_reason or "镜头未满足动作与空间契约"
-            )
-            result.rejection_evidence = semantic_review_failure_evidence(review)
-            result.errors.append(f"历史镜头语义验收不通过: {semantic_failure}")
-            result.local_path = str(rejected_takes[0])
-            self._notify_progress(result)
-            if not self._retake_allowed(result):
-                return result
+        prior_outcome, semantic_failure = await self._handle_prior_rejected_takes(
+            result=result,
+            shot=shot,
+            rejected_takes=rejected_takes,
+            prev_last_frame=prev_last_frame,
+            prev_shot=prev_shot,
+            storyboard=storyboard,
+            expected_refs=expected_refs,
+            expected_role=expected_role,
+        )
+        if prior_outcome is not None:
+            return prior_outcome
 
         # ─── 缓存检查: dependent takes need matching state provenance ───
-        cached_path = str(
-            self.output_dir / "shots" / f"shot_{shot['shot_id']:03d}.mp4"
+        (
+            cache_outcome,
+            semantic_retake_count,
+            semantic_failure,
+            resume_task_id,
+            resume_descriptor,
+        ) = await self._try_reuse_local_cache(
+            result=result,
+            shot=shot,
+            prev_last_frame=prev_last_frame,
+            prev_shot=prev_shot,
+            storyboard=storyboard,
+            expected_refs=expected_refs,
+            expected_role=expected_role,
+            state_reference_required=state_reference_required,
+            resume_task_id=resume_task_id,
+            resume_descriptor=resume_descriptor,
+            semantic_retake_count=semantic_retake_count,
+            semantic_failure=semantic_failure,
         )
-        resume_materialization = bool(
-            resume_descriptor and resume_descriptor.get('resume_from') == 'provider_result'
-        )
-        cache_is_compatible = (
-            not state_reference_required
-            or self._provenance_matches(
-                cached_path, shot, expected_refs, expected_role
-            )
-        )
-        if (
-            not resume_materialization
-            and Path(cached_path).exists()
-            and Path(cached_path).stat().st_size > 0
-            and cache_is_compatible
-        ):
-            presented = ensure_presentation(cached_path, shot, prev_last_frame, self.output_dir)
-            qa = check_video_quality(presented)
-            if qa["pass"]:
-                result.status = "success"
-                result.local_path = cached_path
-                result.quality_score = qa["quality_score"]
-                result.technical_quality_score = qa["quality_score"]
-                self._restore_local_provenance(result, cached_path)
-                cache_accepted = True
-                if self.semantic_reviewer:
-                    review = await self._review_take(
-                        cached_path,
-                        shot,
-                        previous_frame_path=prev_last_frame,
-                        previous_shot=prev_shot,
-                        storyboard=storyboard,
-                    )
-                    result.semantic_accepted = review.accepted
-                    result.observed_end_state = review.observed_end_state
-                    if not self._admit_review(result, review, shot, cached_path, expected_refs, expected_role):
-                        reason = review.failure_reason or "镜头未满足动作与空间契约"
-                        result.rejection_evidence = semantic_review_failure_evidence(
-                            review
-                        )
-                        result.errors.append(f"缓存镜头语义验收不通过: {reason}")
-                        rejected_path = self._preserve_rejected_take(
-                            shot["shot_id"], cached_path
-                        )
-                        result.local_path = rejected_path
-                        result.last_frame_url = None
-                        cache_accepted = False
-                        if semantic_retake_count >= 1 or not self._retake_allowed(result):
-                            result.status = "failed"
-                            self._notify_progress(result)
-                            return result
-                        semantic_retake_count += 1
-                        semantic_failure = reason
-                        result.status = "running"
-                        result.provider_task_id = None
-                        resume_task_id = None
-                        # The local take proves this submitted task reached a
-                        # terminal result and was rejected. A retake is a new
-                        # contract-bound submission, never a poll of that task.
-                        resume_descriptor = None
-                        self._notify_progress(result)
-                        print(
-                            "     ⚠ 缓存镜头语义验收不通过，执行唯一一次定向重拍: "
-                            f"{reason}"
-                        )
-
-                if cache_accepted:
-                    if not self.semantic_reviewer:
-                        result.accepted_contract_version = ACTION_CONTRACT_VERSION
-                        result.accepted_contract_fingerprint = self._compiled_contract_fingerprint(shot)
-                        result.acceptance_policy = "technical_only"
-                        self._write_acceptance_context(
-                            shot["shot_id"],
-                            cached_path,
-                            shot,
-                            expected_refs,
-                            expected_role,
-                            policy="technical_only",
-                        )
-                    # 从缓存视频提取尾帧, 供后续镜头衔接。
-                    lastframe_path = str(
-                        self.output_dir / "shots" / f"shot_{shot['shot_id']:03d}_lastframe.jpg"
-                    )
-                    try:
-                        from tools.ffmpeg_ops import get_video_duration
-                        dur = get_video_duration(cached_path)
-                        extract_frame(
-                            cached_path, lastframe_path, timestamp=max(0, dur - 0.1)
-                        )
-                        result.last_frame_url = lastframe_path
-                    except Exception:
-                        result.last_frame_url = None
-
-                    print(
-                        f"     ♻️ 缓存命中: {cached_path} "
-                        f"(技术质量: {qa['quality_score']})"
-                    )
-                    if shot.get("extract_character_ref") and not self.semantic_reviewer:
-                        await self._extract_character_ref(shot, cached_path, storyboard)
-
-                    self._notify_progress(result)
-                    return result
-            else:
-                print(f"     ⚠ 缓存文件 QA 不通过 ({qa['issues']}), 重新生成")
-        elif not resume_materialization and Path(cached_path).exists() and Path(cached_path).stat().st_size > 0:
-            result.status = "failed"
-            result.local_path = cached_path
-            result.rejection_evidence = pipeline_state_failure_evidence(
-                "reference_provenance_mismatch"
-            )
-            result.errors.append(
-                "本地镜头的状态参考溯源与当前合同不匹配；已停止，"
-                "缓存冲突本身不授权提交新的付费生成任务"
-            )
-            self._notify_progress(result)
-            return result
+        if cache_outcome is not None:
+            return cache_outcome
 
         rate_limit_backoff = 0
         max_rate_limit_retries = 3
@@ -771,6 +624,9 @@ class VideoGenerator:
                     reference_chain_depth=result.reference_chain_depth,
                 )
 
+                hosting = ExitStack()
+                reservation_id = None
+                reservation_settled = False
                 try:
                     if resume_descriptor is None and self.check_paid_take:
                         self.check_paid_take(shot['shot_id'])
@@ -784,8 +640,13 @@ class VideoGenerator:
                     has_state_reference = self._has_state_reference(
                         shot, prev_shot, prev_last_frame, image_urls, role
                     )
-                    materials = material_plan(image_urls, role, execution=execution_intent(shot), live=resume_descriptor is None,
-                        strict_generated=resume_descriptor is None and getattr(self.api, 'requires_original_materials', False))
+                    execution = execution_intent(shot)
+                    if resume_descriptor is None:
+                        materials = hosting.enter_context(submission_materials(
+                            image_urls, role, execution, self.output_dir,
+                            strict_generated=getattr(self.api, 'requires_original_materials', False)))
+                    else:
+                        materials = material_plan(image_urls, role, execution=execution)
                     if materials and motion:
                         raise GenerationReadinessError('原始人物/状态参考与独立动作参考需联合分配容量；当前不能混用，也不删参考试错')
                     resuming_existing_task = resume_descriptor is not None
@@ -816,7 +677,7 @@ class VideoGenerator:
                     if not resuming_existing_task and prompt_profile == "policy_safe":
                         prompt = compile_policy_safe_prompt(
                             shot,
-                            storyboard=storyboard,
+                            storyboard=render_cast(storyboard,materials),
                             has_state_reference=has_state_reference,
                             image_role=role,
                             reference_count=len(image_urls),
@@ -830,7 +691,7 @@ class VideoGenerator:
                         if has_explicit_action_contract(shot):
                             prompt = compile_normal_provider_prompt(
                                 shot,
-                                storyboard,
+                                render_cast(storyboard,materials),
                                 has_observed_start=has_state_reference,
                             )
                         else:
@@ -871,7 +732,8 @@ class VideoGenerator:
                                 prepare_identity_assets(self.output_dir, storyboard, has_submissions=True)
                             except ValueError as exc:
                                 raise GenerationReadinessError(str(exc)) from exc
-                        prompt = identity_reference_bindings(image_urls, role, self.character_refs) + prompt
+                        prompt = identity_reference_bindings(image_urls, role,
+                            self.identity_observations.bindings(self.character_refs, image_urls)) + prompt
                         if motion:
                             validate_video_reference(
                                 motion.get("video_url") or motion["asset_uri"],
@@ -913,6 +775,13 @@ class VideoGenerator:
                     reservation_id = None
 
                     if not resuming_existing_task:
+                        if self.submission_probe is not None:
+                            report = await self.submission_probe(shot['shot_id'],prompt,materials,image_urls,role,
+                                dict(duration=provider_duration,ratio=storyboard.get('aspect_ratio','16:9'),
+                                     model=deg_config['model'],resolution=deg_config['resolution'],
+                                     generate_audio=shot.get('generate_audio',True),
+                                     return_last_frame=self.api.supports_last_frame))
+                            raise SubmissionInspected(report)
                         record_request(self.output_dir, shot['shot_id'], candidate.attempts, {
                             'prompt': prompt, 'duration': provider_duration,
                             'ratio': storyboard.get('aspect_ratio', '16:9'),
@@ -920,10 +789,14 @@ class VideoGenerator:
                             'generate_audio': shot.get('generate_audio', True),
                             'return_last_frame': self.api.supports_last_frame,
                             'provenance': generation_provenance,
+                            **({'reference_videos':video_fingerprints(materials)}
+                               if materials and materials['operation'].get('previs_video') else {}),
                         })
 
                     # A new provider task is paid work. Persist its authorization
                     # before the call; existing remote tasks are polling only.
+                    reservation_id = None
+                    reservation_settled = False
                     if not resuming_existing_task and self.reserve_paid_take:
                         reservation_id = self.reserve_paid_take(shot["shot_id"])
                     result = candidate
@@ -931,8 +804,10 @@ class VideoGenerator:
 
                     # 调用 API
                     def remember_submission(task_id: str) -> None:
+                        nonlocal reservation_settled
                         if reservation_id and self.confirm_paid_take_submission:
                             self.confirm_paid_take_submission(reservation_id, task_id)
+                            reservation_settled = True
                         self._write_generation_provenance(
                             shot["shot_id"], generation_provenance, task_id
                         )
@@ -969,6 +844,7 @@ class VideoGenerator:
                         prompt_attempt['submission_diagnostic'] = gen_result['submission_diagnostic']
                     if gen_result.get("error_type") == "submission_unknown":
                         # 保留 reserved 账本；没有任务 ID 不等于供应商没有创建任务。
+                        reservation_settled = True
                         prompt_attempt["outcome"] = "pending"
                         result.provider_error_type = "submission_unknown"
                         result.provider_error_message = gen_result['error']
@@ -980,6 +856,7 @@ class VideoGenerator:
                     if gen_result.get("error_type") in {"reference_validation", "authentication", "permission_denied"}:
                         if reservation_id and self.release_unsubmitted_paid_take:
                             self.release_unsubmitted_paid_take(reservation_id)
+                        reservation_settled = True
                         prompt_attempt["outcome"] = "failed"
                         result.provider_error_type = gen_result["error_type"]
                         result.provider_error_code = gen_result.get("error_code")
@@ -987,9 +864,19 @@ class VideoGenerator:
                         result.errors.append(gen_result["error"])
                         self._notify_progress(result)
                         return result
-                    resume_task_id = None
-                    resume_descriptor = None
                     returned_task_id = gen_result.get("provider_task_id")
+                    if (resuming_existing_task and returned_task_id
+                            and str(returned_task_id) != str(resume_task_id)):
+                        result.status = 'failed'
+                        result.provider_error_type = 'provider_identity_mismatch'
+                        result.provider_error_locus = 'provider_result'
+                        result.errors.append(
+                            '恢复查询返回了不同的 provider task；已停止且未下载、未提交新任务')
+                        self._notify_progress(result)
+                        return result
+                    if not resuming_existing_task:
+                        resume_task_id = None
+                        resume_descriptor = None
                     if returned_task_id:
                         result.provider_task_id = str(returned_task_id)
                         prompt_attempt["provider_task_id"] = result.provider_task_id
@@ -999,10 +886,12 @@ class VideoGenerator:
                             reservation_id,
                             result.provider_task_id,
                         )
+                        reservation_settled = True
                     elif reservation_id and self.release_unsubmitted_paid_take:
                         # SeedanceAPI returns no task ID only when task creation
                         # failed before a provider identity existed.
                         self.release_unsubmitted_paid_take(reservation_id)
+                        reservation_settled = True
                     if self._is_privacy_failure(gen_result):
                         gen_result["error_type"] = "privacy"
                     if gen_result["status"] == "succeeded":
@@ -1069,6 +958,8 @@ class VideoGenerator:
                         local_path = str(
                             self.output_dir / "shots" / f"shot_{shot['shot_id']:03d}.mp4"
                         )
+                        prior_receipt = receipt_path(local_path)
+                        had_prior_receipt = prior_receipt.is_file()
                         try:
                             await self.api.download_video(
                                 gen_result["video_url"], local_path
@@ -1083,19 +974,42 @@ class VideoGenerator:
                             return result
                         result.local_path = local_path
                         result.last_frame_url = gen_result.get("last_frame_url")
-                        capture_output(local_path, gen_result)
+                        verified_prior_receipt = False
+                        if resuming_existing_task and had_prior_receipt:
+                            if not self._local_result_receipt_matches(
+                                    local_path, resume_task_id or ''):
+                                result.status = 'failed'
+                                result.provider_error_type = 'provider_result_mismatch'
+                                result.provider_error_locus = 'provider_result'
+                                result.errors.append(
+                                    '同一任务重新取得的原片字节与既有 provider 收据不一致；'
+                                    '已停止且不会把变更媒体当作旧 accepted')
+                                self._notify_progress(result)
+                                return result
+                            # Signed result URLs may legitimately rotate or expire.
+                            # The sealed task/hash receipt remains authoritative and
+                            # must not be rewritten merely because polling returned a
+                            # fresh URL for the same immutable bytes.
+                            verified_prior_receipt = True
+                        if not verified_prior_receipt:
+                            capture_output(local_path, gen_result)
 
                         # 质量检测
                         try:
                             presented = ensure_presentation(local_path, shot, prev_last_frame, self.output_dir)
                             qa = check_video_quality(presented)
                         except Exception as exc:
-                            result.status = "failed"
+                            # The original bytes and provider receipt are already
+                            # durable. Retry only local presentation/QA on resume.
+                            result.status = "running"
+                            result.provider_error_type = "local_processing"
+                            result.provider_error_locus = "local_processing"
                             result.rejection_evidence = technical_failure_evidence(
                                 unavailable=True
                             )
                             result.errors.append(
-                                "远端任务已成功，但本地技术 QA 异常；已停止且不会重新提交: "
+                                "远端任务已成功，但本地技术 QA 暂不可用；"
+                                "恢复时只重试本地步骤且不会重新下载或提交: "
                                 f"{exc}"
                             )
                             self._notify_progress(result)
@@ -1167,8 +1081,9 @@ class VideoGenerator:
                             # The paid take is already accepted; never regenerate it
                             # just because local observation failed. Keep provider tail
                             # when available and stop before a dependent next shot.
-                            remote_tail = gen_result.get("last_frame_url") if not shot.get('media_selection') else None
-                            if remote_tail and not shot.get('presentation_policy'):
+                            remote_tail = gen_result.get("last_frame_url")
+                            if (remote_tail and not receipt_path(local_path).exists()
+                                    and not shot.get('media_selection') and not shot.get('presentation_policy')):
                                 result.last_frame_url = remote_tail
                                 result.errors.append(
                                     f"本地尾帧提取失败，保留 provider 尾帧: {exc}"
@@ -1215,7 +1130,9 @@ class VideoGenerator:
 
                     elif gen_result.get("error_type") == "copyright_policy":
                         detail = self._provider_failure_detail(gen_result)
-                        if not copyright_retry_used:
+                        output_video = (gen_result.get("error_locus") == "output_video" or
+                                        gen_result.get("error_code") == "OutputVideoSensitiveContentDetected.PolicyViolation")
+                        if output_video and not copyright_retry_used and self._retake_allowed(result):
                             copyright_retry_used = True
                             result.errors.append(
                                 f"L{level}: 输出触发版权策略，执行唯一一次版权边界澄清重试 "
@@ -1223,9 +1140,8 @@ class VideoGenerator:
                             )
                             print("     ⚠ 输出触发版权策略，保持镜头合同并进行一次版权边界澄清重试")
                             continue
-                        result.errors.append(
-                            f"L{level}: 输出连续触发版权策略，已停止重试 ({detail})"
-                        )
+                        scope = '生成的视频' if output_video else '本次请求'
+                        result.errors.append(f"L{level}: 供应商版权策略提示{scope}可能涉及版权限制，生成已停止 ({detail})")
                         result.status = "failed"
                         self._notify_progress(result)
                         return result
@@ -1304,6 +1220,8 @@ class VideoGenerator:
                     self._notify_progress(result)
                     return result
                 except Exception as e:
+                    if self.submission_probe is not None:
+                        raise
                     if result is candidate and result.provider_task_id:
                         # 受理后的本地失败只能恢复这个任务；磁盘/来源保存异常
                         # 不能穿过通用重试循环，再创建一个已经成功生成的 Take。
@@ -1318,14 +1236,354 @@ class VideoGenerator:
                         )
                         self._notify_progress(result)
                         return result
+                    if reservation_id and not reservation_settled:
+                        if isinstance(e, (ValueError, OSError)):
+                            if self.release_unsubmitted_paid_take:
+                                self.release_unsubmitted_paid_take(reservation_id)
+                            result.errors.append(f"L{level}: 提交前校验/素材异常，已释放预留额度并停止: {str(e)}")
+                            result.status = "failed"
+                            self._notify_progress(result)
+                            return result
+                        result.provider_error_type = "submission_unknown"
+                        result.provider_error_locus = "task_creation"
+                        result.status = "running"
+                        result.errors.append(
+                            f"L{level}: 预留后调用异常且未获任务 ID，已停止重试以避免重复扣费: {str(e)}"
+                        )
+                        self._notify_progress(result)
+                        return result
                     result.errors.append(f"L{level}: {str(e)}")
                     print(f"     ⚠ L{level} 异常: {str(e)[:200]}")
+
+                finally:
+                    hosting.close()
 
                 await asyncio.sleep(5 * (attempt + 1))
 
         result.status = "failed"
         self._notify_progress(result)
         return result
+
+    async def _try_restore_accepted_shot(
+        self,
+        *,
+        restored: dict,
+        shot: dict,
+        prev_last_frame: Optional[str],
+        prev_shot: Optional[dict],
+        storyboard: dict,
+        expected_refs: list[str],
+        expected_role: Optional[str],
+    ) -> ShotResult:
+        """Restore an already-accepted shot or offline-revalidate it if provenance drifted."""
+        ensure_motion_lineage(shot, str(restored["local_path"]))
+        if not self._restored_provenance_matches(
+            restored,
+            str(restored["local_path"]),
+            shot,
+            expected_refs,
+            expected_role,
+        ):
+            if self.submission_probe is not None:
+                raise GenerationReadinessError('前段验收来源发生变化，冻结预检停止')
+            result = ShotResult(
+                shot_id=shot["shot_id"],
+                status="failed",
+                local_path=str(restored["local_path"]),
+                errors=[
+                    "已接受镜头的编译合同、有效提示词或状态参考与当前请求不匹配；"
+                    "必须由当前语义验收器离线复核，且不会在 resume 中隐式提交新的付费生成任务"
+                ],
+                rejection_evidence=pipeline_state_failure_evidence(
+                    "acceptance_context_mismatch"
+                ),
+            )
+            if self.semantic_reviewer and Path(result.local_path).is_file():
+                review = await self._review_rejected_take(
+                    result,
+                    shot,
+                    Path(result.local_path),
+                    previous_frame_path=prev_last_frame,
+                    previous_shot=prev_shot,
+                    storyboard=storyboard,
+                )
+                if review and self._admit_review(result, review, shot, result.local_path, expected_refs, expected_role):
+                    result.status = "success"
+                    result.last_frame_url = self._extract_local_tail_frame(
+                        shot["shot_id"], result.local_path, shot
+                    )
+                    result.recovery_actions.append("offline_revalidate_accepted_take")
+                    result.rejection_evidence = []
+                    result.errors = []
+                    self._notify_progress(result)
+                    return result
+                if review is None:
+                    result.rejection_evidence = technical_failure_evidence()
+                elif not review.accepted:
+                    result.rejection_evidence = semantic_review_failure_evidence(review)
+            self._notify_progress(result)
+            return result
+
+        result = ShotResult(
+            shot_id=shot["shot_id"],
+            status="success",
+            provider_task_id=restored.get("provider_task_id"),
+            local_path=str(restored["local_path"]),
+            last_frame_url=(
+                str(restored["last_frame_url"])
+                if restored.get("last_frame_url")
+                else None
+            ),
+            quality_score=int(restored.get("quality_score", 0)),
+            technical_quality_score=int(restored.get("technical_quality_score", 0)),
+            semantic_accepted=restored.get("semantic_accepted"),
+            observed_end_state=dict(restored.get("observed_end_state", {})),
+            model_used=str(restored.get("model_used", "")),
+            resolution_used=str(restored.get("resolution_used", "")),
+            attempts=int(restored.get("attempts", 0)),
+            errors=list(restored.get("errors", [])),
+            provider_error_locus=restored.get("provider_error_locus"),
+            prompt_profile=restored.get("prompt_profile"),
+            prompt_fingerprint=restored.get("prompt_fingerprint"),
+            compiled_contract_version=restored.get("compiled_contract_version"),
+            compiled_contract_fingerprint=restored.get("compiled_contract_fingerprint"),
+            accepted_contract_version=restored.get("accepted_contract_version"),
+            accepted_contract_fingerprint=restored.get("accepted_contract_fingerprint"),
+            semantic_evaluator_version=restored.get("semantic_evaluator_version"),
+            acceptance_policy=restored.get("acceptance_policy"),
+            review_warnings=list(restored.get('review_warnings', [])),
+            recovery_actions=list(restored.get("recovery_actions", [])),
+            prompt_attempts=list(restored.get("prompt_attempts", [])),
+            reference_chain_depth=int(restored.get("reference_chain_depth", 0)),
+        )
+        if (receipt_path(result.local_path).exists() or shot.get('media_selection')
+                or shot.get('presentation_policy') or not result.last_frame_url
+                or not Path(result.last_frame_url).is_file()):
+            result.last_frame_url = self._extract_local_tail_frame(
+                shot["shot_id"], result.local_path, shot
+            )
+        if self.semantic_reviewer and (result.semantic_accepted is True
+                or result.acceptance_policy == 'reviewed_with_warnings'):
+            accepted_boxes = self.semantic_reviewer.accepted_identity_crop_boxes(
+                resolve_presentation(result.local_path, shot, self.output_dir)
+            )
+            if accepted_boxes:
+                self._register_identity_crops(
+                    shot_id=shot["shot_id"],
+                    video_path=result.local_path,
+                    crop_boxes=accepted_boxes,
+                    shot=shot,
+                )
+        self._notify_progress(result)
+        print("     ♻️ 恢复已接受镜头，不重新生成或重新判定")
+        return result
+
+    async def _handle_prior_rejected_takes(
+        self,
+        *,
+        result: ShotResult,
+        shot: dict,
+        rejected_takes: list[Path],
+        prev_last_frame: Optional[str],
+        prev_shot: Optional[dict],
+        storyboard: dict,
+        expected_refs: list[str],
+        expected_role: Optional[str],
+    ) -> tuple[ShotResult | None, str]:
+        """Re-evaluate archived rejected takes before authorizing any new paid submission."""
+        semantic_retake_count = len(rejected_takes)
+        if semantic_retake_count >= 2:
+            if self.semantic_reviewer:
+                reassessed = await self._reassess_latest_rejected_take(
+                    result,
+                    shot,
+                    rejected_takes[-1],
+                    previous_frame_path=prev_last_frame,
+                    previous_shot=prev_shot,
+                    storyboard=storyboard,
+                    image_urls=expected_refs,
+                    image_role=expected_role,
+                )
+                return reassessed, ""
+            result.status = "failed"
+            result.errors.append(
+                "语义验收已达到上限（原始 take + 1 次定向重拍），"
+                "必须修改分镜契约后创建新运行"
+            )
+            self._notify_progress(result)
+            return result, ""
+        if semantic_retake_count == 1:
+            if not self.semantic_reviewer:
+                result.status = "failed"
+                result.local_path = str(rejected_takes[0])
+                result.rejection_evidence = pipeline_state_failure_evidence(
+                    "semantic_reviewer_unavailable"
+                )
+                result.errors.append(
+                    "已有 rejected take，但语义验收器未启用；为避免无依据消耗唯一重拍预算，已停止"
+                )
+                self._notify_progress(result)
+                return result, ""
+            review = await self._review_rejected_take(
+                result,
+                shot,
+                rejected_takes[0],
+                previous_frame_path=prev_last_frame,
+                previous_shot=prev_shot,
+                storyboard=storyboard,
+            )
+            if review is None:
+                result.status = "failed"
+                result.rejection_evidence = technical_failure_evidence()
+                self._notify_progress(result)
+                return result, ""
+            from pipeline.review_policy import decide_review
+            if decide_review(review, self.review_mode or 'strict').allowed:
+                promoted = self._promote_rejected_take(
+                    result,
+                    shot,
+                    rejected_takes[0],
+                    review,
+                    image_urls=expected_refs,
+                    image_role=expected_role,
+                )
+                return promoted, ""
+            semantic_failure = review.failure_reason or "镜头未满足动作与空间契约"
+            result.rejection_evidence = semantic_review_failure_evidence(review)
+            result.errors.append(f"历史镜头语义验收不通过: {semantic_failure}")
+            result.local_path = str(rejected_takes[0])
+            if not self._retake_allowed(result):
+                result.status = "failed"
+                self._notify_progress(result)
+                return result, semantic_failure
+            self._notify_progress(result)
+            return None, semantic_failure
+        return None, ""
+
+    async def _try_reuse_local_cache(
+        self,
+        *,
+        result: ShotResult,
+        shot: dict,
+        prev_last_frame: Optional[str],
+        prev_shot: Optional[dict],
+        storyboard: dict,
+        expected_refs: list[str],
+        expected_role: Optional[str],
+        state_reference_required: bool,
+        resume_task_id: Optional[str],
+        resume_descriptor: Optional[dict],
+        semantic_retake_count: int,
+        semantic_failure: str,
+    ) -> tuple[ShotResult | None, int, str, Optional[str], Optional[dict]]:
+        """Validate and reuse compatible local shot media before submitting a new provider task."""
+        cached_path = str(self.output_dir / "shots" / f"shot_{shot['shot_id']:03d}.mp4")
+        resume_materialization = bool(
+            resume_descriptor and resume_descriptor.get('resume_from') == 'provider_result'
+        )
+        resume_local_result = bool(
+            resume_descriptor and resume_descriptor.get('resume_from') == 'local_result'
+        )
+        if resume_local_result and not self._local_result_receipt_matches(cached_path, resume_task_id or ''):
+            result.status = 'failed'
+            result.provider_error_type = 'local_processing'
+            result.provider_error_locus = 'local_processing'
+            result.errors.append('本地原片或供应商结果收据无法核对；已停止且不会轮询或提交新的付费任务')
+            self._notify_progress(result)
+            return result, semantic_retake_count, semantic_failure, resume_task_id, resume_descriptor
+        cache_is_compatible = (
+            not state_reference_required
+            or self._provenance_matches(cached_path, shot, expected_refs, expected_role)
+        )
+        if (
+            not resume_materialization
+            and Path(cached_path).exists()
+            and Path(cached_path).stat().st_size > 0
+            and cache_is_compatible
+        ):
+            try:
+                presented = ensure_presentation(cached_path, shot, prev_last_frame, self.output_dir)
+                qa = check_video_quality(presented)
+            except Exception as exc:
+                if not resume_local_result:
+                    raise
+                result.status = 'running'
+                result.provider_error_type = 'local_processing'
+                result.provider_error_locus = 'local_processing'
+                result.local_path = cached_path
+                result.errors.append(f'本地技术 QA 仍不可用；保留原片与结果收据，未下载或提交: {exc}')
+                self._notify_progress(result)
+                return result, semantic_retake_count, semantic_failure, resume_task_id, resume_descriptor
+            if qa["pass"]:
+                result.status = "success"
+                result.local_path = cached_path
+                result.quality_score = qa["quality_score"]
+                result.technical_quality_score = qa["quality_score"]
+                self._restore_local_provenance(result, cached_path)
+                cache_accepted = True
+                if self.semantic_reviewer:
+                    review = await self._review_take(
+                        cached_path,
+                        shot,
+                        previous_frame_path=prev_last_frame,
+                        previous_shot=prev_shot,
+                        storyboard=storyboard,
+                    )
+                    result.semantic_accepted = review.accepted
+                    result.observed_end_state = review.observed_end_state
+                    if not self._admit_review(result, review, shot, cached_path, expected_refs, expected_role):
+                        reason = review.failure_reason or "镜头未满足动作与空间契约"
+                        result.rejection_evidence = semantic_review_failure_evidence(review)
+                        result.errors.append(f"缓存镜头语义验收不通过: {reason}")
+                        rejected_path = self._preserve_rejected_take(shot["shot_id"], cached_path)
+                        result.local_path = rejected_path
+                        result.last_frame_url = None
+                        cache_accepted = False
+                        if semantic_retake_count >= 1 or not self._retake_allowed(result):
+                            result.status = "failed"
+                            self._notify_progress(result)
+                            return result, semantic_retake_count, semantic_failure, resume_task_id, resume_descriptor
+                        semantic_retake_count += 1
+                        semantic_failure = reason
+                        result.status = "running"
+                        result.provider_task_id = None
+                        resume_task_id = None
+                        resume_descriptor = None
+                        self._notify_progress(result)
+                        print(f"     ⚠ 缓存镜头语义验收不通过，执行唯一一次定向重拍: {reason}")
+
+                if cache_accepted:
+                    if not self.semantic_reviewer:
+                        result.accepted_contract_version = ACTION_CONTRACT_VERSION
+                        result.accepted_contract_fingerprint = self._compiled_contract_fingerprint(shot)
+                        result.acceptance_policy = "technical_only"
+                        self._write_acceptance_context(
+                            shot["shot_id"],
+                            cached_path,
+                            shot,
+                            expected_refs,
+                            expected_role,
+                            policy="technical_only",
+                        )
+                    result.last_frame_url = self._extract_local_tail_frame(shot["shot_id"], cached_path, shot)
+                    print(f"     ♻️ 缓存命中: {cached_path} (技术质量: {qa['quality_score']})")
+                    if shot.get("extract_character_ref") and not self.semantic_reviewer:
+                        await self._extract_character_ref(shot, cached_path, storyboard)
+                    self._notify_progress(result)
+                    return result, semantic_retake_count, semantic_failure, resume_task_id, resume_descriptor
+            else:
+                print(f"     ⚠ 缓存文件 QA 不通过 ({qa['issues']}), 重新生成")
+        elif not resume_materialization and Path(cached_path).exists() and Path(cached_path).stat().st_size > 0:
+            result.status = "failed"
+            result.local_path = cached_path
+            result.rejection_evidence = pipeline_state_failure_evidence("reference_provenance_mismatch")
+            result.errors.append(
+                "本地镜头的状态参考溯源与当前合同不匹配；已停止，"
+                "缓存冲突本身不授权提交新的付费生成任务"
+            )
+            self._notify_progress(result)
+            return result, semantic_retake_count, semantic_failure, resume_task_id, resume_descriptor
+        return None, semantic_retake_count, semantic_failure, resume_task_id, resume_descriptor
 
     async def _poll_existing_task(self, task_id: str) -> dict:
         """Keep polling recovery separate from prompt compilation/submission.
@@ -1351,6 +1609,18 @@ class VideoGenerator:
             task_id=task_id,
             on_submitted=None,
         )
+
+    @staticmethod
+    def _local_result_receipt_matches(video_path: str, task_id: str) -> bool:
+        """Trust local recovery only when sealed receipt, task and bytes agree."""
+        from pipeline.provider_materials import _hash, _read, receipt_path
+        path = Path(video_path)
+        try:
+            receipt = _read(receipt_path(path))
+            digest = _hash(path)
+        except (OSError, ValueError, GenerationReadinessError):
+            return False
+        return receipt.get('task_id') == task_id and receipt.get('video_sha256') == digest
 
     @staticmethod
     def _compiled_contract_fingerprint(shot: dict) -> str:
@@ -1390,7 +1660,7 @@ class VideoGenerator:
         provenance['identity_bindings'] = [
             {'image_index': index, 'character': name}
             for index, path in enumerate(image_urls, 1)
-            for name, reference in self.character_refs.items()
+            for name, reference in self.identity_observations.bindings(self.character_refs, image_urls).items()
             if role == 'reference_image' and reference == path
         ]
         materials = plan_evidence(material_plan(image_urls, role, execution=execution_intent(shot)))
@@ -1430,16 +1700,17 @@ class VideoGenerator:
             return path.with_name(f"{path.stem}_generation.json")
         return self.output_dir / "shots" / f"shot_{shot_id:03d}_generation.json"
 
+    @staticmethod
+    def _atomic_write_json_file(path: Path, payload: dict) -> None:
+        from pipeline.fs_utils import atomic_write_json
+        atomic_write_json(path, payload)
+
     def _write_generation_provenance(
         self, shot_id: int, provenance: dict, task_id: str | None
     ) -> None:
         payload = {**provenance, "provider_task_id": task_id}
         path = self._generation_provenance_path(shot_id)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        temporary.replace(path)
+        self._atomic_write_json_file(path, payload)
 
     def _acceptance_context(
         self,
@@ -1516,11 +1787,7 @@ class VideoGenerator:
         stored["acceptance_context"] = self._acceptance_context(
             shot, image_urls, role, policy=policy
         )
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        temporary.replace(path)
+        self._atomic_write_json_file(path, stored)
 
     def _provenance_matches(
         self, video_path: str, shot: dict, image_urls: list[str], role: Optional[str]
@@ -1664,8 +1931,7 @@ class VideoGenerator:
             capability = shot['reference_view'].get('execution_capability')
             if capability and capability['mode'] == 'original_video_guidance':
                 # 状态视窗不替代人物身份。分别绑定，供应商层再按原视频去重。
-                identities = [self.character_refs[name] for name in shot.get('characters', [])
-                              if name in self.character_refs]
+                identities = self.identity_observations.references(self.character_refs, shot.get('characters', []))
                 if any(not os.path.isfile(path) for path in identities):
                     raise ValueError('已绑定的身份参考不可用；未丢弃身份或提交生成')
                 refs = list(dict.fromkeys([view, *identities]))
@@ -1673,9 +1939,20 @@ class VideoGenerator:
                     raise ValueError('取景状态与身份参考超过 9 张；未丢弃参考或提交生成')
                 return append_guidance(shot, refs, role, prev_last_frame, self.output_dir)
             return append_guidance(shot, [view], role, prev_last_frame, self.output_dir)
-        identities = [self.character_refs[name] for name in shot.get('characters', [])
-                      if name in self.character_refs and os.path.isfile(self.character_refs[name])]
+        identities = self.identity_observations.references(self.character_refs, shot.get('characters', []))
         refs, role = resolve_image_references(shot, prev_last_frame, prev_shot, identities)
+        anchor_path = shot.get("_keyframe_anchor_path")
+        if (
+            anchor_path
+            and os.path.isfile(anchor_path)
+            and str(shot.get("continuity_from_previous") or "").strip().lower() != "seamless"
+        ):
+            if not refs:
+                refs = [anchor_path]
+                role = "first_frame"
+            else:
+                refs = list(dict.fromkeys([anchor_path, *refs]))[:9]
+                role = "reference_image"
         print(f"     [REF] {shot.get('continuity_from_previous') or 'legacy'}: {role or 'T2V'}, {len(refs)} 张")
         return append_guidance(shot, refs, role, prev_last_frame, self.output_dir)
 
@@ -1704,7 +1981,7 @@ class VideoGenerator:
         crop_entities = [
             name
             for name in visible_characters
-            if name not in self.character_refs
+            if (self.identity_observations.enabled or name not in self.character_refs)
             and name in character_catalog
             and character_catalog[name].get("reference_mode", "identity") == "identity"
         ]
@@ -1730,6 +2007,11 @@ class VideoGenerator:
             temporal_args = ({'previous_video_path': previous_shot.get('_accepted_video_path'),
                               'previous_shot': previous_shot}
                              if enabled(shot) and previous_shot is not None else {})
+            if temporal_args and shot.get('observed_origin'):
+                from pipeline.reference_reuse import reference_sources
+                refs = self.identity_observations.references(self.character_refs, visible_characters)
+                temporal_args['replay_reference_sources'] = reference_sources(
+                    [*refs, *([previous_frame_path] if previous_frame_path else [])], provenance)
             return await asyncio.to_thread(
                 self.semantic_reviewer.review,
                 presented,
@@ -2247,81 +2529,10 @@ class VideoGenerator:
         crop_boxes: Mapping[str, tuple[float, float, float, float]],
         shot: dict | None = None,
     ) -> None:
-        """Persist reviewer-approved identity crops from the reviewed midpoint."""
-        import cv2
-        from tools.ffmpeg_ops import get_video_duration
-
-        valid_boxes = {}
-        for name, box in crop_boxes.items():
-            if (
-                name in self.character_refs
-                or not isinstance(box, (list, tuple))
-                or len(box) != 4
-            ):
-                continue
-            try:
-                x1, y1, x2, y2 = (float(value) for value in box)
-            except (TypeError, ValueError):
-                continue
-            if (
-                0.0 <= x1 < x2 <= 1.0
-                and 0.0 <= y1 < y2 <= 1.0
-                and x2 - x1 >= 0.1
-                and y2 - y1 >= 0.1
-            ):
-                valid_boxes[str(name)] = (x1, y1, x2, y2)
-        if not valid_boxes:
-            return
-
-        midpoint_path = self.output_dir / "shots" / (
-            f"shot_{shot_id:03d}_identity_midpoint.jpg"
-        )
-        try:
-            from pipeline.media_selection import resolve_media_window
-            presented = resolve_presentation(video_path, shot, self.output_dir)
-            window = resolve_media_window(shot, presented)
-            duration = window['duration'] if window else get_video_duration(presented)
-            extract_frame(
-                presented,
-                str(midpoint_path),
-                timestamp=window['midpoint_seconds'] if window else duration * 0.5,
-            )
-            frame = cv2.imread(str(midpoint_path))
-            if frame is None or frame.size == 0:
-                return
-            height, width = frame.shape[:2]
-            for name, (x1, y1, x2, y2) in valid_boxes.items():
-                left = max(0, min(width - 1, round(x1 * width)))
-                top = max(0, min(height - 1, round(y1 * height)))
-                right = max(left + 1, min(width, round(x2 * width)))
-                bottom = max(top + 1, min(height, round(y2 * height)))
-                crop = frame[top:bottom, left:right]
-                if crop.shape[0] < 48 or crop.shape[1] < 48:
-                    continue
-
-                filename = self._safe_character_filename(name)
-                ref_path = self.output_dir / "character_refs" / f"{filename}.jpg"
-                temporary = ref_path.with_suffix(".tmp.jpg")
-                if not cv2.imwrite(str(temporary), crop):
-                    temporary.unlink(missing_ok=True)
-                    continue
-                temporary.replace(ref_path)
-                digest = hashlib.sha256(ref_path.read_bytes()).hexdigest()
-                existing = self.character_ref_hashes.get(digest)
-                if existing and existing != name:
-                    ref_path.unlink(missing_ok=True)
-                    print(
-                        f"     ⚠ 拒绝重复角色参考: {name} 与 {existing} 使用了同一裁剪"
-                    )
-                    continue
-                self.character_refs[name] = str(ref_path)
-                self.character_ref_hashes[digest] = name
-                bind_derivation(str(ref_path), video_path, kind='identity',
-                    timestamp=window['midpoint_seconds'] if window else duration * .5,
-                    character=name, box=source_box(video_path, shot, self.output_dir, [x1, y1, x2, y2]))
-                print(f"     📸 已注册验收裁剪身份参考: {name} → {ref_path}")
-        finally:
-            midpoint_path.unlink(missing_ok=True)
+        self.identity_observations.register(shot_id=shot_id, video_path=video_path,
+            crop_boxes=crop_boxes, shot=shot, anchors=self.character_refs,
+            hashes=self.character_ref_hashes, extract_frame=extract_frame,
+            safe_filename=self._safe_character_filename)
 
     @staticmethod
     def _safe_character_filename(name: str) -> str:

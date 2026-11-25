@@ -28,12 +28,14 @@ class TimedServices(PresentationServices):
         shot = self.planning[0]['storyboard']['shots'][len(self.submissions) - 1]
         for event in value.get('action_event_evidence', []):
             beat = shot['action_beats'][event['event_id'] - 1]
+            event.pop('sampled_timing', None)
             for destination, source in [('observed_start_seconds', 'start_seconds'),
                     ('observed_effect_seconds', 'effect_at_seconds'),
                     ('observed_reaction_seconds', 'reaction_at_seconds'), ('observed_end_seconds', 'end_seconds')]:
                 event[destination] = beat[source]
             event['active_intervals'] = [{'start_seconds': beat['start_seconds'], 'end_seconds': beat['end_seconds']}]
-        return completion(value)
+        from functional_observation_cases import annotated_sample_timing
+        return completion(annotated_sample_timing(value, kwargs))
 
 
 @pytest.mark.asyncio
@@ -57,6 +59,12 @@ async def test_real_fifteen_unit_creation_to_full_export_and_resume(tmp_path, mo
     for module in ('storyboard', 'planning_review', 'continuation', 'semantic_review', 'scene_binding'):
         monkeypatch.setattr(f'pipeline.{module}.OpenAI', lambda **_: services)
     monkeypatch.setattr('pipeline.generator.SeedanceAPI', lambda: services)
+    from functional_observation_cases import annotated_assembly_response
+    assembled = []
+    def offline_assembly(task, boards):
+        assembled.append(task)
+        return annotated_assembly_response(task, boards)
+    monkeypatch.setattr('pipeline.assembly_review.observe', offline_assembly)
     monkeypatch.setattr(config, 'OUTPUT_DIR', tmp_path / 'runs')
     monkeypatch.setattr(config, 'LUTS_DIR', tmp_path / 'no-luts')
     monkeypatch.setattr(config, 'MUSIC_DIR', tmp_path / 'no-music')
@@ -73,9 +81,10 @@ async def test_real_fifteen_unit_creation_to_full_export_and_resume(tmp_path, mo
         criteria = contract['completion_contract']['criteria']
         contribution = next(c for c in criteria.values()
             if c.get('source', {}).get('reference') == '/intent/completion_goals/3')
-        assert contribution['kind'] == 'contribution'
-        assert len(contribution['execution_scope']['units']) == [5, 4, 4, 2][index]
-        assert contribution['goal_context']['participating_shots'] == [1, 2, 3, 4]
+        assert len(contribution['local_staging']) == [5, 4, 4, 2][index]
+        assert all(unit['shot_id'] == index + 1 for unit in contribution['local_staging'])
+        assert 'goal_context' not in contribution
+    assert any(t['shots'] == [1,2,3,4] and t['key'].startswith('/intent/completion_goals/3@') for t in assembled)
     video = next(s for s in get_video_info(result)['streams'] if s['codec_type'] == 'video')
     assert float(video['duration']) == pytest.approx(24, abs=1 / 24)
     assert int(video['nb_frames']) == 576

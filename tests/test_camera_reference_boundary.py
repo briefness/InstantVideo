@@ -176,6 +176,7 @@ async def test_view_lowering_reaches_sdk_and_missing_identity_stops(tmp_path, or
     assert len(requests[0]['content']) == 3
     assert 'data:image' not in json.dumps(requests[0])
     Path(next(iter(gen.character_refs.values()))).unlink()
-    with pytest.raises(ValueError, match='身份参考不可用'):
+    from pipeline.readiness import GenerationReadinessError
+    with pytest.raises(GenerationReadinessError, match='人物参考不可用'):
         gen._build_image_refs(shot, tail, previous)
     assert len(requests) == 1

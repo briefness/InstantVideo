@@ -7,7 +7,7 @@ import httpx
 from openai import APIConnectionError, APIStatusError
 from pydantic import BaseModel, ConfigDict, Field
 
-from tools.submission_evidence import creation_diagnostic, identifier
+from pipeline.diagnostic_utils import creation_diagnostic, identifier
 
 
 Phase = Literal['unknown', 'request', 'receive_response', 'save_diagnostic',

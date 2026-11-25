@@ -165,7 +165,7 @@ def setup_music():
   搜索以下关键词, 下载第一个高评分结果:
 """)
         for filename, query in missing:
-            print(f"     "{query}" → 保存为 {filename}")
+            print(f'     "{query}" → 保存为 {filename}')
 
         print(f"""
   其他免费来源:

@@ -57,6 +57,71 @@ def test_same_background_and_moving_subjects_with_different_paths_are_not_replay
     assert compare_sequences(left, right)['status'] == 'inconclusive'
 
 
+@pytest.mark.parametrize('count', [5, 6, 7])
+def test_short_dynamic_evidence_does_not_need_two_seconds_of_padding(count):
+    from tools.sequence_reuse import compare_sequences
+    frames = np.random.default_rng(8).uniform(0, 255, (24,36,64)).astype(np.float32)
+    current = frames.copy()
+    current[count:] = frames[count:][::-1]
+    assert compare_sequences(frames, current)['status'] == 'replayed_prefix'
+
+
+def test_single_change_or_exposure_flicker_is_not_independent_motion_evidence():
+    from tools.sequence_reuse import compare_sequences
+    frames = np.zeros((24,36,64), dtype=np.float32)
+    frames[12:] = 200
+    assert compare_sequences(frames, frames)['status'] == 'inconclusive'
+    flicker = np.repeat(np.arange(24)[:,None,None] * 6., 36, axis=1).repeat(64, axis=2)
+    assert compare_sequences(flicker, flicker)['status'] == 'inconclusive'
+
+
+def test_latest_original_contains_short_replay_from_nonadjacent_identity_source():
+    from tools.sequence_reuse import measure_reuse
+    root = Path(__file__).parents[1] / 'output/20261117_191039_819565'
+    if not root.exists():
+        pytest.skip('本地原片不随仓库分发')
+    result = measure_reuse(root/'shots/shot_001.mp4', root/'shots/shot_003.mp4', 6, 6)
+    assert result['status'] == 'replayed_prefix'
+    assert result['current_sha256'] == '179a08b989597347fa223b9ca72da1f74d45727de6e4b29c8cf083adf496ab3e'
+    assert 1 < result['matched_seconds'] < 2
+    assert result['motion_correlation'] > .98
+
+
+@pytest.mark.parametrize('mode', ['strict', 'normal'])
+def test_latest_raw_reference_replay_overrules_model_pass_without_model_call(tmp_path, mode):
+    import hashlib
+    from types import SimpleNamespace as NS
+    from pipeline.semantic_review import SemanticTakeReviewer
+    from pipeline.review_policy import decide_review
+    root = Path(__file__).parents[1] / 'output/20261117_191039_819565'
+    if not root.exists():
+        pytest.skip('本地原片不随仓库分发')
+    request_path = root/'submission_requests/shot_003_attempt_001.json'
+    request = json.loads(request_path.read_text())
+    old_review_path = root/'semantic_reviews/179a08b989597347fa223b9ca72da1f74d45727de6e4b29c8cf083adf496ab3e.json'
+    original_bytes = request_path.read_bytes(), old_review_path.read_bytes()
+    assert json.loads(original_bytes[1])['review']['action_handoff_valid'] is True
+    binding = next(b for b in request['provenance']['provider_materials']['bindings'] if b.get('usage') == 'identity')
+    references = [{'path':str(root/'shots/shot_001.mp4'), 'sha256':binding['source_sha256'],
+                   'duration':binding['source_duration']}]
+    assert hashlib.sha256(Path(references[0]['path']).read_bytes()).hexdigest() == references[0]['sha256']
+    shot = json.loads((root/'continuations/shot_003.json').read_text())['execution_shot']
+    story = json.loads((root/'result_admission.json').read_text())['execution_storyboard']
+    def forbidden(**kwargs):
+        pytest.fail('已证实的动态重演不应调用模型')
+    reviewer = SemanticTakeReviewer(tmp_path, review_mode=mode, client=NS(chat=NS(completions=NS(create=forbidden))))
+    result = reviewer.review(str(root/'shots/shot_003.mp4'), shot,
+        previous_video_path=str(root/'shots/shot_002.mp4'), previous_shot=story['shots'][1],
+        previous_frame_path=str(root/'shots/shot_002_lastframe.jpg'), replay_reference_sources=references)
+    assert not result.action_handoff_valid and not decide_review(result, mode).allowed
+    report = json.loads(next((tmp_path/'semantic_reviews/sequence_reuse').glob('*.json')).read_text())
+    assert len(report['comparisons']) == 2
+    assert report['comparisons'][0]['status'] == 'replayed_interval'
+    assert report['comparisons'][0]['current_start_seconds'] == 2.
+    assert report['comparisons'][1]['status'] == 'replayed_prefix'
+    assert original_bytes == (request_path.read_bytes(), old_review_path.read_bytes())
+
+
 def test_new_successor_intent_is_not_inferred_from_source_duration():
     from pipeline.provider_operation import execution_intent, compile_operation
     state = dict(usage='selected_state', logical_index=1, media_label='视频1', source_task_id='offline',

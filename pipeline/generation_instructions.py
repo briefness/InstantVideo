@@ -12,6 +12,7 @@ from pipeline.performance import allocated_interaction_target, flexible_choreogr
 from pipeline.result_observations import completion_contract
 from pipeline.creative_direction import creative_direction_projection, creative_direction_instruction
 from pipeline.motion_timing import motion_timing_projection, motion_timing_instruction
+from pipeline.film_crew import character_rhythm_projection
 
 
 VERSION = 'scene-instructions-v1'
@@ -87,6 +88,8 @@ def shooting_projection(shot: dict, storyboard: dict) -> dict:
         'result_hold_seconds': (shot.get('production_slot') or {}).get('result_hold_seconds', 0),
         'required_final_outcome': (shot.get('production_slot') or {}).get('required_outcome', ''),
         'creative_direction': creative_direction_projection(shot),
+        **({'performer_qualities':dict(shot['performer_qualities'])} if shot.get('performer_qualities') else {}),
+        **({'character_rhythm': rhythm} if (rhythm := character_rhythm_projection(shot)) else {}),
         'motion_timing': motion_timing_projection(shot),
         'creative_context': ((shot.get('production_slot') or {}).get('creative_brief', '')
                              if shot.get('result_admission') != 'reviewed-results-v1' else ''),
@@ -191,6 +194,12 @@ def shooting_instruction_parts(projection: dict) -> list[str]:
                        ('visual_description', 'Authored visual direction'), ('mood', 'Shot mood')):
         if projection[key]:
             parts.append(f'{label}: ' + projection[key])
+    if projection.get('performer_qualities'):
+        from pipeline.film_crew import cast_direction
+        parts.append('Screen movement quality: '+cast_direction(projection['performer_qualities']))
+    if projection.get('character_rhythm'):
+        from pipeline.film_crew import character_rhythm_instruction
+        parts.append(character_rhythm_instruction(projection['character_rhythm']))
     parts.extend(p for p in (creative_direction_instruction(projection['creative_direction']),
                             motion_timing_instruction(projection['motion_timing'])) if p)
     return parts

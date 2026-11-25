@@ -234,11 +234,13 @@ def test_formal_compilation_preserves_joint_goal_without_expanding_local_work():
     assert catalog['evidence_policy']=='grounded-requirements-v2'
     prompt = compile_normal_provider_prompt(story['shots'][0],story,has_observed_start=False)
     function_section = prompt.split('Required observable functions: ',1)[1].split('Play this ',1)[0]
-    contribution = next(c['requirement_context'] for c in task['cases'].values()
-                        if c['requirement_context']['kind']=='contribution')
-    assert contribution['goal_context']['action'] in function_section
-    assert all(u['shot_id']==1 for u in contribution['execution_scope']['units'])
-    original_joint = next(c for c in catalog['criteria'].values() if c.get('execution_scope'))
+    key, original_joint = next((k,c) for k,c in catalog['criteria'].items() if c.get('execution_scope'))
+    contribution = task['cases'][key]['requirement_context']
+    assert original_joint['action'] in function_section
+    assert original_joint['action'] not in json.dumps(contribution, ensure_ascii=False)
+    assert all(u['shot_id']==1 for u in contribution['local_staging'])
+    from pipeline.review_schedule import scheduled_goals
+    assert any(t['goal'] == original_joint['action'] for t in scheduled_goals(story))
     for unit in original_joint['execution_scope']['units']:
         if unit['shot_id'] != 1:
             assert unit['action'] not in function_section

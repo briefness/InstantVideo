@@ -100,6 +100,8 @@ def compile_normal_provider_prompt(
         parts.append("do not introduce events beyond the ordered contract" if contract.review_projection.get('action_events')
                      or (shot.get('production_slot') or {}).get('authoring_protocol') == 'scene-units-v1'
                      else "do not introduce another major action")
+    from pipeline.film_crew import character_rhythm_instruction, character_rhythm_projection
+    parts.append(character_rhythm_instruction(character_rhythm_projection(shot)))
     return ". ".join(part for part in parts if part).strip() + "."
 
 
@@ -146,6 +148,8 @@ def _compile_scene_frame_prompt(shot: dict, storyboard: dict, contract, *, has_o
     parts.extend(_normal_composition_parts(shot, has_observed_start=has_observed_start))
     if not (contract.review_projection.get('performance_policy') or {}).get('motion_timing'):
         parts.append('do not introduce events beyond the ordered contract')
+    from pipeline.film_crew import character_rhythm_instruction, character_rhythm_projection
+    parts.append(character_rhythm_instruction(character_rhythm_projection(shot)))
     return '. '.join(p for p in parts if p).strip() + '.'
 
 
@@ -263,6 +267,10 @@ def compile_policy_safe_prompt(
                               'Creative direction v1:')):
             parts.append(part)
     # 功能义务来自共享编译器，不以人类可读标题作为跨模块数据协议。
+    from pipeline.film_crew import character_rhythm_instruction, character_rhythm_projection
+    rhythm_instruction = character_rhythm_instruction(character_rhythm_projection(shot))
+    if rhythm_instruction:
+        parts.append(rhythm_instruction)
     from pipeline.completion_intent import intent_instruction
     from pipeline.observed_boundary import EXECUTION_VERSION, instruction as origin_instruction
     from pipeline.generation_instructions import local_goal_instructions

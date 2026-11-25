@@ -69,12 +69,16 @@ async def test_scene_creation_reaches_final_media_and_reuses_completed_delivery(
             wire['shot']['action_plan']['first']['kind'] = 'performance'
             shot['action_plan'][0]['kind'] = 'performance'
     original = deepcopy(wires)
-    source = tmp_path / 'test-pattern.mp4'
     dimensions = config.SEEDANCE_OUTPUT_DIMENSIONS['480p']['16:9'].replace(':', 'x')
-    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
-        f'testsrc2=s={dimensions}:r=24:d=6.125', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6.125',
-        '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(source)], check=True)
-    services = SceneServices([source] * 4, Responses(reply, identity, *wires), shots, len(identity['characters']))
+    sources = []
+    for i in range(len(shots)):
+        source = tmp_path / f'test-pattern-{i}.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i',
+            f'testsrc2=s={dimensions}:r=24:d={7*i+6.125}', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6.125',
+            '-vf', f'trim=start={7*i},setpts=PTS-STARTPTS,hue=h={90*i}', '-c:v', 'libx264', '-preset',
+            'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(source)], check=True)
+        sources.append(source)
+    services = SceneServices(sources, Responses(reply, identity, *wires), shots, len(identity['characters']))
     for module in ('storyboard', 'planning_review', 'continuation', 'semantic_review', 'scene_binding'):
         monkeypatch.setattr(f'pipeline.{module}.OpenAI', lambda **_: services)
     monkeypatch.setattr('pipeline.generator.SeedanceAPI', lambda: services)

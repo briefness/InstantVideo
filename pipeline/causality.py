@@ -147,7 +147,10 @@ class CompiledActionContract:
                 'do not invent exact timestamps. Missing actions, reversed causality and wrong results '
                 'remain violations, independently of their duration. '
             )
-            if policy.get('time_basis') == 'sample-bounds-v1' and requires_measured_timing(policy):
+            if policy.get('timing_observation') in ('sample-indices-v1', 'sample-indices-v2') and requires_measured_timing(policy):
+                from pipeline.sampled_timing import INSTRUCTION, V2_INSTRUCTION
+                time_evidence = V2_INSTRUCTION if policy['timing_observation'] == 'sample-indices-v2' else INSTRUCTION
+            elif policy.get('time_basis') == 'sample-bounds-v1' and requires_measured_timing(policy):
                 time_evidence += (' Timestamps locate observations at the supplied samples; '
                     'cause and response may share a sample. Do not invent sub-frame delays. '
                     'The program evaluates order at that sampling resolution separately from visible causality. ')
@@ -196,15 +199,20 @@ class CompiledActionContract:
             'or prolonged locked contact cannot replace an earlier event. Unknown evidence is false. '
         )
 
-    def event_evidence_schema(self) -> dict:
+    def event_evidence_schema(self, sample_count: int | None = None) -> dict:
         from pipeline.performance import requires_measured_timing
         events = self.review_projection.get('action_events') or []
         properties = {'event_id': {'type': 'integer', 'enum': [e['event_id'] for e in events]},
                       **{key: {'type': 'boolean'} for key in self.event_evidence_fields()}}
         measured = requires_measured_timing(self.review_projection.get('performance_policy'))
-        if measured:
+        observation = (self.review_projection.get('performance_policy') or {}).get('timing_observation')
+        sampled = observation in ('sample-indices-v1', 'sample-indices-v2')
+        if measured and sampled:
+            from pipeline.sampled_timing import timing_schema
+            properties['sampled_timing'] = timing_schema(sample_count, observation=observation)
+        elif measured:
             properties.update({key: {'type': 'number'} for key in OBSERVED_TIMES})
-        if measured and (self.review_projection.get('performance_policy') or {}).get('version') == 'performance-v2-outcomes':
+        if measured and not sampled and (self.review_projection.get('performance_policy') or {}).get('version') == 'performance-v2-outcomes':
             properties['active_intervals'] = {'type': 'array', 'maxItems': 24, 'items': {
                 'type': 'object', 'properties': {'start_seconds': {'type': 'number'}, 'end_seconds': {'type': 'number'}},
                 'required': ['start_seconds', 'end_seconds'], 'additionalProperties': False}}
@@ -212,7 +220,7 @@ class CompiledActionContract:
                 'items': {'type': 'object', 'properties': properties,
                           'required': list(properties), 'additionalProperties': False}}
 
-    def event_evidence_shape_issues(self, value: object) -> list[str]:
+    def event_evidence_shape_issues(self, value: object, sample_count: int | None = None) -> list[str]:
         from pipeline.performance import requires_measured_timing
         events = self.review_projection.get('action_events') or []
         if not isinstance(value, list) or len(value) != len(events):
@@ -224,6 +232,13 @@ class CompiledActionContract:
                     or any(type(observed.get(key)) is not bool for key in self.event_evidence_fields())):
                 issues.append(f"事件{event['event_id']}缺少对应的完整布尔证据；不能错配、重复或省略事件")
             elif requires_measured_timing(self.review_projection.get('performance_policy')):
+                observation = self.review_projection['performance_policy'].get('timing_observation')
+                if observation in ('sample-indices-v1', 'sample-indices-v2'):
+                    from pipeline.sampled_timing import timing_shape_issues
+                    issues.extend(timing_shape_issues(observed, sample_count, observation=observation))
+                    continue
+                if 'sampled_timing' in observed:
+                    issues.append('采样观察与当前时间合同不匹配')
                 issues.extend(observed_timing_shape_issues(observed))
                 if self.review_projection['performance_policy']['version'] == 'performance-v2-outcomes':
                     from pipeline.performance import active_interval_shape_issues
@@ -1187,21 +1202,26 @@ def _orientation_toward(
 
 
 def _depth_rank(position: str) -> int | None:
-    if "foreground" in position:
+    if "foreground" in position or "前景" in position:
         return 0
-    if "background" in position or "far end" in position or "distant" in position:
+    if "background" in position or "far end" in position or "distant" in position or "背景" in position or "远景" in position:
         return 2
-    if "midground" in position:
+    if "midground" in position or "中景" in position:
         return 1
     return None
 
 
 def _horizontal_rank(position: str) -> int | None:
-    if "left" in position:
+    has_left = "left" in position or "左" in position
+    has_right = "right" in position or "右" in position
+    if has_left and has_right:
+        # 双向运动描述（如 "moving left to right" / "从左到右"）不硬归为左侧
+        return None
+    if has_left:
         return -1
-    if "right" in position:
+    if has_right:
         return 1
-    if "center" in position or "centre" in position:
+    if "center" in position or "centre" in position or "中间" in position or "居中" in position:
         return 0
     return None
 

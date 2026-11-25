@@ -71,6 +71,8 @@ async def test_raw_creation_to_four_clips_export_and_resume_without_replanning(t
             '-shortest', str(source)], check=True)
         sources.append(source)
     services = GoalServices(sources, Responses(*values))
+    from functional_observation_cases import annotated_assembly_response
+    monkeypatch.setattr('pipeline.assembly_review.observe', annotated_assembly_response)
     for module in ('storyboard', 'planning_review', 'continuation', 'semantic_review', 'scene_binding'):
         monkeypatch.setattr(f'pipeline.{module}.OpenAI', lambda **_: services)
     monkeypatch.setattr('pipeline.generator.SeedanceAPI', lambda: services)

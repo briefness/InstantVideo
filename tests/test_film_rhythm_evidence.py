@@ -49,6 +49,7 @@ def test_unequal_shot_density_passes_at_film_level(tmp_path):
     assert saved['interaction_seconds'][0] >= 7
 
 
+
 @pytest.mark.parametrize('minimum,status,error', [(13.6, 'failed', RuntimeError),
                                                  (12., 'uncertain', SemanticReviewUnavailableError)])
 def test_film_admission_stops_on_insufficient_or_uncertain_actual_time(tmp_path, minimum, status, error):

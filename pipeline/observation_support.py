@@ -8,7 +8,10 @@ from pipeline.llm_options import ark_output_schema, structured_output_options
 from pipeline.result_observations import observation_criteria, DYNAMIC_STATE
 from pipeline.run_state import RunWorkspace
 from pipeline.structured_response import load_unique_json, completion_response_record
-from pipeline.assessment_scope import local_assessment, source_requirement, INSTRUCTION as SCOPE_INSTRUCTION
+from pipeline.assessment_scope import source_requirement, INSTRUCTION as SCOPE_INSTRUCTION
+from pipeline.support_record import (
+    SupportFailure, bound_record, previous_failure, recoverable_selection, response_body, verify_recorded_proof,
+)
 
 
 VERSION = 'observation-support-v4-evidence-context'
@@ -77,7 +80,8 @@ def support_fingerprint(payload: dict) -> str:
 
 
 def support_input(catalog: dict, value: dict) -> dict:
-    criteria = observation_criteria(local_assessment(catalog))
+    from pipeline.review_schedule import shot_questions
+    criteria = observation_criteria(shot_questions(catalog))
     observations = value['observations']
     if set(criteria) != set(observations):
         raise ValueError('核对输入的要求与观察来源不一致')
@@ -92,6 +96,8 @@ def support_input(catalog: dict, value: dict) -> dict:
         cases[key] = {'requirement': requirement,
                       'requirement_context': deepcopy(criterion),
                       'observation': witness['observation'], 'sample_indices': deepcopy(witness['sample_indices'])}
+        if catalog.get('evidence_policy') == 'grounded-requirements-v2' and criterion.get('domain') in ('continuity','camera'):
+            cases[key]['requirement_context']['evidence_scopes'] = ['previous','current']
         source_requirement(criterion)
     context = observed_context(value)
     for criterion in criteria.values():
@@ -112,7 +118,8 @@ def support_input(catalog: dict, value: dict) -> dict:
             **({'evidence_policy':catalog['evidence_policy']} if catalog.get('evidence_policy') else {})}
 
 
-def apply_support(catalog: dict, value: dict, proof: dict, *, visual_manifest: dict | None = None) -> dict:
+def apply_support(catalog: dict, value: dict, proof: dict, *, visual_manifest: dict | None = None,
+                  advisory=frozenset()) -> dict:
     """只接受完整且有原文来源的判定；从不以新的支持意见覆盖原始否定。"""
     from pipeline.support_witness import POLICIES, CURRENT_POLICY, decode_witnesses
     payload = support_input(catalog, value)
@@ -160,17 +167,29 @@ def apply_support(catalog: dict, value: dict, proof: dict, *, visual_manifest: d
                or value['observations'][k]['status'] == 'unknown']
     conflict = [k for k in cases if value['observations'][k]['status'] == 'violated'
                 and proof['decisions'][k]['verdict'] == 'supported']
-    if unknown or conflict:
-        keys = unknown or conflict
+    unsettled = set(unknown) | set(conflict)
+    keys = [k for k in cases if k in unsettled and k not in advisory]
+    if keys:
         details = {k:grounded[k] for k in keys if k in grounded}
         fact_conflict = any(v['witness'].get('observation')=='refuted' for v in details.values())
-        raise SupportJudgmentError('evidence_conflict' if fact_conflict or conflict else 'semantic_uncertainty',keys,details)
+        raise SupportJudgmentError('evidence_conflict' if fact_conflict or set(conflict).intersection(keys)
+                                   else 'semantic_uncertainty',keys,details)
     for key in cases:
         row = proof['decisions'][key]
+        if key in unsettled:
+            # 两份原证据保留在缓存中；分歧不生成新的肯定或否定画面事实。
+            result['observations'][key]['status'] = 'unknown'
+            continue
         result['observations'][key]['status'] = (
             'satisfied' if row['verdict'] == 'supported' else 'violated')
         if payload.get('evidence_policy') == CURRENT_POLICY:
-            result['observations'][key].update(observation=row['witness']['finding'],
+            finding = row['witness']['finding']
+            if row['witness'].get('cut_states') and row['verdict'] == 'contradicted':
+                from pipeline.cut_witness import compare
+                physical, detail = compare(row['witness']['cut_states'], row['witness']['evidence'], visual_manifest)
+                if physical == 'unfulfilled':
+                    finding = detail
+            result['observations'][key].update(observation=finding,
                 sample_indices=[int(r.split(':')[1]) for r in row['witness']['evidence']
                                 if r.startswith('current_clip:')])
     return result
@@ -190,7 +209,9 @@ def recorded_uncertainty(saved: dict) -> list[str]:
         body = load_unique_json(choices[0].get('content'))
         from pipeline.support_witness import POLICIES, decode_witnesses
         if payload.get('evidence_policy') in POLICIES:
-            return [k for k,v in decode_witnesses(body,payload).items() if v['verdict']=='unknown']
+            wire = bool(saved['input'].get('selection_protocol') and not saved.get('replayed_from'))
+            rows = decode_witnesses(body,payload,wire=wire,schema=saved['input'].get('schema') if wire else None)
+            return [k for k,v in rows.items() if v['verdict']=='unknown']
         decisions = body['decisions']
         if (set(body) != {'decisions'} or not isinstance(decisions, dict) or set(decisions) != set(cases)
                 or any(v not in ('supported', 'contradicted', 'unknown') for v in decisions.values())):
@@ -200,8 +221,9 @@ def recorded_uncertainty(saved: dict) -> list[str]:
         return []
 
 
-def assert_support_available(cache_dir: Path, video_hash: str) -> None:
+def assert_support_available(cache_dir: Path, video_hash: str, *, advisory=frozenset()):
     """协议升级不是重新花费授权；历史未完成调用仍然阻止静默再调用。"""
+    history = []
     for path in (Path(cache_dir) / 'support').glob('*.json'):
         if path.is_symlink() or path.stat().st_size > 2_000_000:
             raise ValueError('核对历史记录不可确认；未调用模型')
@@ -211,29 +233,38 @@ def assert_support_available(cache_dir: Path, video_hash: str) -> None:
                 or saved.get('state') not in {'started', 'failed', 'returned'}):
             raise ValueError('核对历史记录格式无效；未调用模型')
         if saved['input']['video_hash'] == video_hash:
+            history.append((path,saved))
             uncertainty = recorded_uncertainty(saved)
             assessment = saved.get('assessment') or {}
-            if uncertainty:
+            if uncertainty and not (saved.get('state') == 'returned' and set(uncertainty) <= advisory):
                 code, details = assessment.get('code','semantic_uncertainty'), assessment.get('details')
                 from pipeline.support_witness import POLICIES, decode_witnesses
                 payload = saved['input'].get('payload') or {}
                 if payload.get('evidence_policy') in POLICIES:
                     # 完整原响应先于assessment落盘；恢复从原证据推导，不能丢掉崩溃窗口中的原因。
                     body = load_unique_json(saved['response']['choices'][0]['content'])
-                    grounded = decode_witnesses(body,payload)
+                    wire = bool(saved['input'].get('selection_protocol') and not saved.get('replayed_from'))
+                    grounded = decode_witnesses(body,payload,wire=wire,
+                                                schema=saved['input'].get('schema') if wire else None)
                     details = {k:grounded[k] for k in uncertainty}
                     code = ('evidence_conflict' if any(v['witness'].get('observation')=='refuted'
                             for v in details.values()) else 'semantic_uncertainty')
                 raise SupportJudgmentError(code, uncertainty, details)
             if assessment.get('code') in ('semantic_uncertainty', 'evidence_conflict'):
-                raise SupportJudgmentError(assessment['code'], assessment['criteria'],assessment.get('details'))
+                keys = assessment['criteria']
+                if not keys or saved.get('state') != 'returned' or not set(keys) <= advisory:
+                    raise SupportJudgmentError(assessment['code'], keys,assessment.get('details'))
         if (saved.get('input', {}).get('video_hash') == video_hash
                 and saved.get('state') != 'returned'):
-            raise ValueError('该原片已有未完成或失败核对；更换协议不授权重复调用')
+            if recoverable_selection(path,saved) is not None:
+                continue
+            raise previous_failure(saved)
+    return history
 
 
 def verify_support(catalog: dict, value: dict, *, client, model: str,
-                   cache_dir: Path, video_hash: str, visual_evidence: dict | None = None) -> tuple[dict, dict]:
+                   cache_dir: Path, video_hash: str, visual_evidence: dict | None = None,
+                   advisory=frozenset(), replay_only=False) -> tuple[dict, dict]:
     payload = support_input(catalog, value)
     source_observation_hash = support_fingerprint(value)
     instruction, visual_manifest, protocol = INSTRUCTION, None, VERSION
@@ -255,9 +286,8 @@ def verify_support(catalog: dict, value: dict, *, client, model: str,
     if witnessed:
         instruction = (support_witness.INDEPENDENT_INSTRUCTION
             if payload.get('evidence_policy') == support_witness.CURRENT_POLICY else support_witness.INSTRUCTION)+' '+SCOPE_INSTRUCTION
-        if payload.get('evidence_policy') == support_witness.CURRENT_POLICY:
-            instruction += f' 本次每项finding最多{support_witness.finding_limit(payload)}个字符。'
-    assert_support_available(cache_dir, video_hash)
+        instruction += ' ' + support_witness.selection_instruction(payload)
+    history = assert_support_available(cache_dir, video_hash, advisory=advisory)
     choices = ['supported', 'contradicted', 'unknown']
     schema = {'type': 'object', 'properties': {'decisions': {
         'type': 'object', 'properties': {k: {'type': 'string', 'enum': choices}
@@ -274,34 +304,60 @@ def verify_support(catalog: dict, value: dict, *, client, model: str,
         raise ValueError('核对目录超过单次有限判定容量；未调用模型')
     options = structured_output_options(model, reasoning=False)
     bound = {'payload': payload, 'video_hash': video_hash, 'model': model,
+             **({'selection_protocol':'catalog-selection-v2'} if witnessed else {}),
              'instruction': instruction, 'schema': schema,
              'execution': {'max_completion_tokens': budget, 'temperature': 0, **options}}
     digest = hashlib.sha256(json.dumps(bound, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     directory = Path(cache_dir) / 'support'
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f'{digest}.json'
+    archived = None
+    for old_path,old in history:
+        if old_path==path or old.get('replayed_from') or not witnessed:
+            continue
+        # A protocol change cannot silently re-query a completed call. Failed
+        # calls are reusable only for the exact source and the retired bound.
+        same = old['input'].get('payload')==payload and old['input'].get('model')==model
+        if old['state']=='failed' and (not same or old.get('source_observation_hash')!=source_observation_hash):
+            raise ValueError('历史核对与本次原片、要求或原始观察来源不一致；未重复调用')
+        if same:
+            if archived is not None or not bound_record(old_path,old):
+                raise ValueError('历史核对来源不唯一或指纹不符')
+            archived = old
     if path.exists():
         if path.is_symlink() or path.stat().st_size > 2_000_000:
             raise ValueError('观察核对记录无效；未重复调用')
         saved = load_unique_json(path.read_text())
         if saved.get('input_hash') != digest or saved.get('input') != bound or saved.get('state') != 'returned':
             raise ValueError('观察核对已有未完成或失败记录；未重复调用')
+        if witnessed:
+            verify_recorded_proof(saved)
         proof = saved['proof']
+    elif archived and archived['state']=='returned':
+        verify_recorded_proof(archived)
+        proof = archived['proof']
+        return apply_support(catalog,value,proof,visual_manifest=visual_manifest,advisory=advisory),proof
     else:
+        if replay_only or any(s.get('assessment') or recorded_uncertainty(s) for _, s in history):
+            raise ValueError('已保存的判断未与当前证据匹配；保留原片，未重新调用')
         # 调用前落盘，连接错误、格式错误、中断均不能在恢复时偷加模型调用。
         saved = {'input_hash': digest, 'input': bound, 'state': 'started',
                  **({'source_observation_hash': source_observation_hash}
                     if payload.get('evidence_policy') == support_witness.CURRENT_POLICY else {})}
         RunWorkspace._atomic_write_json(path, saved)
         try:
-            response = client.chat.completions.create(model=model, temperature=0,
-                messages=[{'role': 'system', 'content': instruction}, *images,
-                          {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
-                response_format={'type': 'json_schema', 'json_schema': {
-                    'name': 'observation_support', 'strict': True, 'schema': ark_output_schema(schema)}},
-                max_completion_tokens=budget, **options)
-            saved['response'] = completion_response_record(response, model=model)
-            usage = getattr(response, 'usage', None)
+            if archived is not None:
+                saved.update(response=archived['response'],replayed_from=archived['input_hash'])
+                usage = None
+            else:
+                response = client.chat.completions.create(model=model, temperature=0,
+                    messages=[{'role': 'system', 'content': instruction}, *images,
+                              {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}],
+                    response_format={'type': 'json_schema', 'json_schema': {
+                        'name': 'observation_support', 'strict': True, 'schema': ark_output_schema(schema)}},
+                    max_completion_tokens=budget, **options)
+                saved['response'] = completion_response_record(response, model=model)
+                usage = getattr(response, 'usage', None)
             saved['usage'] = {k: v for k in ('prompt_tokens', 'completion_tokens', 'total_tokens')
                               if type(v := getattr(usage, k, None)) is int and v >= 0}
             details = getattr(usage, 'completion_tokens_details', None)
@@ -309,15 +365,8 @@ def verify_support(catalog: dict, value: dict, *, client, model: str,
             if type(reasoning) is int and reasoning >= 0:
                 saved['usage']['reasoning_tokens'] = reasoning
             RunWorkspace._atomic_write_json(path, saved)
-            if len(response.choices) != 1:
-                raise ValueError('核对没有返回唯一候选判定')
-            choice = response.choices[0]
-            if choice.finish_reason != 'stop' or getattr(choice.message, 'refusal', None):
-                saved['failure_code'] = ('output_limit' if choice.finish_reason == 'length'
-                                         else 'incomplete_or_refused')
-                raise ValueError('观察核对未返回完整判定')
-            decision = load_unique_json(choice.message.content)
-            grounded = support_witness.decode_witnesses(decision,payload) if witnessed else {}
+            decision = response_body(saved['response'])
+            grounded = support_witness.decode_witnesses(decision,payload,wire=archived is None) if witnessed else {}
             if not witnessed and (not isinstance(decision, dict) or set(decision) != {'decisions'}
                     or not isinstance(decision['decisions'], dict)
                     or set(decision['decisions']) != set(payload['cases'])
@@ -334,14 +383,22 @@ def verify_support(catalog: dict, value: dict, *, client, model: str,
                 **({'witness':grounded[k]['witness']} if witnessed else {})}
                 for k, verdict in verdicts.items()}}
         except Exception as exc:
-            saved.update(state='failed', error_type=type(exc).__name__)
+            if isinstance(exc,SupportFailure):
+                failure = exc
+            elif 'response' in saved and isinstance(exc,(ValueError,KeyError,TypeError)):
+                failure = SupportFailure('response_contract','核对响应已返回，证据契约不符：'+str(exc))
+            elif 'response' in saved:
+                failure = SupportFailure('local_processing','核对响应已返回，本地处理失败：'+type(exc).__name__)
+            else:
+                failure = SupportFailure('no_response','核对调用未取得响应：'+type(exc).__name__)
+            saved.update(state='failed', error_type=type(exc).__name__,
+                         failure_code=failure.code,failure_detail=str(failure))
             RunWorkspace._atomic_write_json(path, saved)
-            detail = '输出达到上限，未获得完整判定' if saved.get('failure_code') == 'output_limit' else '核对响应不可用'
-            raise ValueError(f'{detail}；保留原片，不自动重试') from exc
+            raise failure from exc
         saved.update(state='returned', proof=proof)
         RunWorkspace._atomic_write_json(path, saved)
     try:
-        checked = apply_support(catalog, value, proof, visual_manifest=visual_manifest)
+        checked = apply_support(catalog, value, proof, visual_manifest=visual_manifest, advisory=advisory)
     except SupportJudgmentError as exc:
         saved['assessment'] = {'code': exc.code, 'criteria': exc.keys,
                                **({'details':exc.details} if exc.details else {})}

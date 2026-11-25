@@ -1,4 +1,4 @@
-"""供应商原始产物与本地观察分离；派生图只保存指向原素材的定位。
+"""供应商原始产物与本地观察分离；按冻结的操作选择原件定位或普通静态观察。
 
 信任不是文件名或 generated=True。来源记录由当前视频凭据签名，绑定 API
 返回的任务、模型、时间、地址和本地原片字节；不跨账号、不剪辑后冒充原片。
@@ -15,51 +15,17 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import config
-from pipeline.readiness import GenerationReadinessError
-from pipeline.run_state import RunWorkspace
+from pipeline.errors import GenerationReadinessError
+from pipeline.fs_utils import canonical_json_bytes as _canonical, sha256_file as _hash
+from pipeline.sealed_receipt import (
+    read_sealed_json as _read,
+    receipt_path,
+    seal_payload as _seal,
+    write_sealed_json as _write,
+)
 
 
 VERSION = 'provider-original-materials-v1'
-
-
-def _hash(path: Path) -> str:
-    with path.open('rb') as handle:
-        return hashlib.file_digest(handle, 'sha256').hexdigest()
-
-
-def _canonical(value: object) -> bytes:
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
-
-
-def _seal(value: dict) -> str:
-    key = str(config.ARK_API_KEY_SEEDANCE or '').encode()
-    if not key:
-        raise GenerationReadinessError('缺少视频凭据，不能核对原始素材所属调用范围')
-    return hmac.new(key, _canonical(value), hashlib.sha256).hexdigest()
-
-
-def _write(path: Path, payload: dict) -> None:
-    # 地址可能含短期签名；不写日志，记录只允许当前系统用户读取。
-    RunWorkspace._atomic_write_json(path, {**payload, 'seal': _seal(payload)})
-    path.chmod(0o600)
-
-
-def _read(path: Path) -> dict:
-    if path.is_symlink() or not path.is_file() or path.stat().st_size > 128_000:
-        raise GenerationReadinessError('素材来源记录缺失或大小无效；不能把本地加工图当作受信原图')
-    try:
-        payload = json.loads(path.read_text())
-        signature = payload.pop('seal')
-        if not isinstance(signature, str) or not hmac.compare_digest(signature, _seal(payload)):
-            raise ValueError
-    except (ValueError, TypeError, KeyError, AttributeError):
-        raise GenerationReadinessError('素材来源记录已变化或不属于当前视频凭据；未提交生成') from None
-    return payload
-
-
-def receipt_path(video: str | Path) -> Path:
-    path = Path(video)
-    return path.with_name(path.stem + '_provider_output.json')
 
 
 def derivation_path(image: str | Path) -> Path:
@@ -215,12 +181,25 @@ def material_plan(images: list[str], role: str | None, *, live: bool = False,
             if path.startswith(('https://', 'http://', 'asset://', 'data:')):
                 continue
             p = Path(path)
-            if source is None and (p.parent.name in {'character_refs', 'reference_views'}
+            if source is None and (any(part in {'character_refs', 'reference_views'} for part in p.parts[:-1])
                     or (p.parent.name == 'shots' and p.name.endswith('_lastframe.jpg'))):
                 raise GenerationReadinessError('历史派生素材缺少官方原始产物来源；需先恢复原任务来源，不能直接上传裁剪或抽帧图试错')
+    control = (execution or {}).get('successor_previs') or {}
+    modeled = control.get('score', {}).get('render_operation') == 'modeled_successor'
+    if modeled and (not any(sources) or role != 'reference_image' or not (
+            control.get('url') or control.get('transport') == 'quick_tunnel')):
+        raise GenerationReadinessError('建模续拍须有已登记的承接观察及可托管的动态预演')
+    if modeled:
+        cut = ((execution or {}).get('motion_match') or {}).get('cut_seconds')
+        if type(cut) not in (int,float) or not math.isfinite(cut) or cut<=0:
+            raise GenerationReadinessError('建模续拍缺少经选择的原片剪辑点')
     if not any(sources):
         return None
-    content, bindings, originals, images_count, videos_count = [], [], {}, 0, 0
+    from pipeline.successor_transport import edits_rehearsal
+    editing = edits_rehearsal((execution or {}).get('successor_previs'))
+    # The edit plate occupies the first video slot. Resolve every locator
+    # against the final order, including multiple identities on the same original.
+    content, bindings, originals, images_count, videos_count = [], [], {}, 0, int(editing)
     duration = 0.
     for index, (path, item) in enumerate(zip(images, sources), 1):
         if item is None:
@@ -233,13 +212,18 @@ def material_plan(images: list[str], role: str | None, *, live: bool = False,
         model = source['model'].replace('.', '-').lower()
         if not model.startswith(('doubao-seedance-2-0', 'doubao-seedance-2-5')):
             raise GenerationReadinessError('原素材模型不在官方人像产物信任范围内')
-        if live:
+        if live and not modeled:
             age = time.time() - source['created_at']
             # 30 天是产物信任期，原始 URL 只有 24 小时；不能混为一谈。
             if not 0 <= age < 23 * 3600:
                 raise GenerationReadinessError('原始素材链接已接近或超过24小时有效期；需先转存未修改原件或确认原任务可用地址，不重新生成')
         original_tail = record['kind'] == 'official_tail' and not record.get('view_window')
-        if original_tail and source['last_frame_url']:
+        wire_sha = None
+        if modeled:
+            from pipeline.static_observation import observation_input
+            kind = 'image_url'
+            url, wire_sha = observation_input(path, record)
+        elif original_tail and source['last_frame_url']:
             kind, url = 'image_url', source['last_frame_url']
         else:
             kind, url = 'video_url', source['video_url']
@@ -273,12 +257,13 @@ def material_plan(images: list[str], role: str | None, *, live: bool = False,
             content.append({'type': kind, kind: {'url': url}, 'role': actual_role})
         label = originals[key]
         locator = '' if kind == 'image_url' else f'在{record["timestamp"]:.3f}秒处'
-        if record.get('box'):
+        if record.get('box') and not modeled:
             locator += f'、归一化区域{json.dumps(record["box"], separators=(",", ":"))}'
         if record.get('character'):
             locator += f'内的人物{json.dumps(record["character"], ensure_ascii=False)}'
-        if record.get('view_window'):
-            locator += f'，按区域{json.dumps(record["view_window"], ensure_ascii=False)}建立新镜头取景'
+        if record.get('view_window') and not modeled:
+            window = json.dumps(record["view_window"], ensure_ascii=False)
+            locator += f'，承接状态的观察区域{window}' if editing else f'，按区域{window}建立新镜头取景'
         bindings.append({'logical_index': index, 'label': label + locator,
             'source_task_id': source['task_id'], 'source_sha256': source['video_sha256'],
             'observation_sha256': record['image_sha256'],
@@ -287,6 +272,13 @@ def material_plan(images: list[str], role: str | None, *, live: bool = False,
             bindings[-1].update(usage=record['kind'], media_label=label, media_type=kind,
                 timestamp=record['timestamp'], source_duration=source['duration'], source_fps=source['fps'],
                 selected_end_seconds=record.get('selected_end_seconds'))
+        if modeled:
+            if (record['kind']=='identity' and source['video_sha256']==control['score']['origin']
+                    and record['timestamp']>cut):
+                raise GenerationReadinessError('同一原片的人物观察晚于选取的承接点')
+            bindings[-1].update(wire_sha256=wire_sha, input_class='ordinary_static_image')
+            bindings[-1]['observation'] = {key:record[key] for key in ('character','box','view_window')
+                                           if record.get(key) is not None}
     if images_count > 9 or videos_count > 3 or duration > 15:
         raise GenerationReadinessError('完整参考超出 Fast 的9图/3视频/视频合计15秒限制；未删除参考、裁剪原片或提交任务')
     if videos_count and any(c['role'] == 'first_frame' for c in content):
@@ -295,7 +287,67 @@ def material_plan(images: list[str], role: str | None, *, live: bool = False,
             'video_duration': duration, 'image_role': role if images_count else None}
     if execution is not None:
         from pipeline.provider_operation import compile_operation
-        plan.update(execution=dict(execution), operation=compile_operation(bindings, execution))
+        operation = compile_operation(bindings, {k:v for k,v in execution.items()
+                                                if k not in {'motion_match','successor_previs'}})
+        if operation.get('terminal_selection') and role == 'reference_image' and not modeled:
+            # 只附加官方未修改的末端画面。裁剪视图、中途观察和图位已满都保留原操作数。
+            record, receipt = sources[operation['source']['logical_index'] - 1]
+            url = receipt.get('last_frame_url')
+            if (url and not record.get('box') and not record.get('view_window')
+                    and record['selected_end_seconds'] - record['timestamp'] <= .051):
+                key = ('image_url', url)
+                if key in originals:
+                    operation['endpoint_image'] = originals[key]
+                elif images_count < 9:
+                    content.append({'type': 'image_url', 'image_url': {'url': url}, 'role': 'reference_image'})
+                    operation['endpoint_image'] = f'图片{images_count + 1}'
+        if 'motion_match' in execution:
+            from tools.match_previs import guide_uri
+            from pipeline.motion_matching import VERSION as MATCH_PROTOCOL
+            match = execution['motion_match']
+            source = operation['source']
+            if not source or match.get('version') != MATCH_PROTOCOL or source['source_sha256'] != match['source_sha256']:
+                raise GenerationReadinessError('动作匹配与连续性原片来源不符')
+            binding = bindings[source['logical_index']-1]
+            selected = binding.get('selected_end_seconds')
+            observed = match.get('source_observation_seconds')
+            if observed is not None and observed != binding['timestamp']:
+                raise GenerationReadinessError('动作匹配与素材绑定的观察帧不符')
+            if selected is not None:
+                same_cut = abs(selected-match['cut_seconds']) <= .001
+            elif binding['usage']=='official_tail':
+                from fractions import Fraction
+                same_cut = abs(binding['source_duration']-match['cut_seconds']) <= 1/float(Fraction(binding['source_fps']))+.001
+            else:
+                # Old selected-state records identify the observed frame only.
+                # The presentation supplies the cut; require the same signed
+                # observation used to compute the match, inside that prefix.
+                same_cut = observed is not None and observed <= match['cut_seconds']+.001
+            if not same_cut:
+                raise GenerationReadinessError('动作匹配与选取的剪辑终点不符')
+            count = sum(item['type']=='image_url' for item in content)
+            if modeled:
+                operation['motion_match_transport'] = 'modeled_entry'
+            elif not match['measurement']['tracks'] and not match.get('events'):
+                operation['motion_match_transport'] = 'insufficient_motion_evidence'
+            elif role == 'first_frame' or count >= 9:
+                operation['motion_match_transport'] = 'entry_instruction'
+            else:
+                content.append({'type':'image_url','image_url':{'url':guide_uri(match)},'role':'reference_image'})
+                operation.update(motion_guide=f'图片{count+1}',motion_match_transport='reference_image',
+                                 motion_guide_basis=match['view_basis'])
+                if match.get('events'):
+                    operation['guide_scope'] = 'authored_timeline'
+                plan['image_role'] = 'reference_image'
+        if execution.get('successor_previs'):
+            from pipeline.successor_transport import bind_control
+            bind_control(plan,operation,execution['successor_previs'],execution.get('motion_match'),
+                         role,live=live)
+            if editing or modeled:
+                observations = (source[0] for source in sources if source)
+                operation['identity_from_observation'] = sorted({obs['character'] for obs in observations
+                    if obs.get('kind')=='identity' and obs.get('character')})
+        plan.update(execution=dict(execution), operation=operation)
     return plan
 
 

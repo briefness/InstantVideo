@@ -1,6 +1,7 @@
 """全局配置 — 所有 API Key 和默认参数集中管理"""
 
 import os
+import sys
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -37,10 +38,33 @@ SEMANTIC_REVIEW_ENABLED = os.getenv("SEMANTIC_REVIEW_ENABLED", "true").lower() =
 SEMANTIC_REVIEW_IMAGE_DETAIL = os.getenv(
     "SEMANTIC_REVIEW_IMAGE_DETAIL", "high"
 ).lower()
+SEMANTIC_REVIEW_MAX_FRAMES = max(
+    2, int(os.getenv("SEMANTIC_REVIEW_MAX_FRAMES", "64"))
+)
+SEMANTIC_REVIEW_VERIFY_SUPPORT = (
+    os.getenv("SEMANTIC_REVIEW_VERIFY_SUPPORT", "true").lower() == "true"
+)
+# 本地零成本 L1 视觉初筛（黑帧/冻结/意外切镜检测），开启后在调用 VLM 前淘汰明显坏片
+SEMANTIC_REVIEW_PRESCREEN_ENABLED = (
+    os.getenv("SEMANTIC_REVIEW_PRESCREEN_ENABLED", "false").lower() == "true"
+)
+# 续拍预演模式: auto(按模型名兼容旧行为) / off(禁用 2D 骨骼动画与隧道) / animatic(强制启用)
+CONTINUATION_PREVIS_MODE = os.getenv("CONTINUATION_PREVIS_MODE", "auto").lower()
+
+# ─── Stage 1.5 前置关键帧锚图 & DAG 波次并行调度 ───
+ANCHOR_PREGEN_ENABLED = os.getenv("ANCHOR_PREGEN_ENABLED", "false").lower() == "true"
+IMAGE_ANCHOR_MODEL = os.getenv("IMAGE_ANCHOR_MODEL", "doubao-seedream-3-0-t2i-250415")
+IMAGE_ANCHOR_API_KEY = os.getenv("IMAGE_ANCHOR_API_KEY", ARK_API_KEY)
+IMAGE_ANCHOR_BASE_URL = os.getenv("IMAGE_ANCHOR_BASE_URL", ARK_BASE_URL)
+PARALLEL_WAVE_EXECUTION = os.getenv("PARALLEL_WAVE_EXECUTION", "true").lower() == "true"
 
 # ─── TTS ───
-TTS_ENGINE = os.getenv("TTS_ENGINE", "macos").lower()
+# macOS 默认 macos；Linux/Windows 默认 edge（跨平台神经语音，需 pip install edge-tts）
+TTS_ENGINE = os.getenv(
+    "TTS_ENGINE", "macos" if sys.platform == "darwin" else "edge"
+).lower()
 TTS_VOICE = os.getenv("TTS_VOICE", "Tingting")
+EDGE_TTS_VOICE = os.getenv("EDGE_TTS_VOICE", "zh-CN-XiaoxiaoNeural")
 VOLCANO_TTS_API_KEY = os.getenv("VOLCANO_TTS_API_KEY")
 VOLCANO_TTS_RESOURCE_ID = "seed-tts-1.0"
 VOLCANO_TTS_ENDPOINT = "wss://openspeech.bytedance.com/api/v3/tts/unidirectional/stream"
@@ -101,20 +125,19 @@ GENERATION_CHAINS = {
 MAX_REFERENCE_CHAIN_DEPTH = 2
 
 # ─── 调色 LUT 映射 ───
+# Seedance 输出为 Rec709 (标准色彩空间)，统一使用 Standard / BMDFilm LUT（避免 SLog3/LOG 导致画面发灰过曝）
 MOOD_LUT_MAP = {
     "cinematic": "IWLTBAP Coronado - Standard.cube",      # 电影感 (Kodak 风格)
     "premium": "IWLTBAP Coronado - Standard.cube",        # 高端质感
-    "energetic": "Cliff-SLog3.cube",                      # 活力 (高对比)
-    "dramatic": "Bat-SLog3.cube",                         # 戏剧化 (暗调)
-    "warm": "Arrakis-SLog3.cube",                         # 暖色调
-    "cold": "Cliff-SLog3.cube",                           # 冷色调
-    "futuristic": "Bat-SLog3.cube",                       # 未来感
-    "documentary": "IWLTBAP Coronado - LOG.cube",         # 纪录片
-    "vintage": "Arrakis-SLog3.cube",                      # 复古
-    "modern_tech": "Cliff-SLog3.cube",                    # 科技感
+    "energetic": "Cliff-BMDFilm.cube",                    # 活力 (高对比)
+    "dramatic": "Bat-BMDFilm.cube",                       # 戏剧化 (暗调)
+    "warm": "Arrakis-BMDFilm.cube",                       # 暖色调
+    "cold": "Cliff-BMDFilm.cube",                         # 冷色调
+    "futuristic": "Bat-BMDFilm.cube",                     # 未来感
+    "documentary": "IWLTBAP Coronado - Standard.cube",    # 纪录片
+    "vintage": "Arrakis-BMDFilm.cube",                    # 复古
+    "modern_tech": "Cliff-BMDFilm.cube",                  # 科技感
 }
-# 注: 以上映射基于你下载的 LUT 包。Seedance 输出为 Rec709 (标准色彩空间),
-# 优先使用 "Standard" 或 "BMDFilm" 后缀的 LUT (非 Log 输入)。
 
 # ─── 音乐库映射 ───
 MUSIC_LIBRARY = {

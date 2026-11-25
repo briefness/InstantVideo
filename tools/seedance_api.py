@@ -21,6 +21,15 @@ from pipeline.motion_reference import validate_video_reference
 from tools.reference_video_url import verify_reference_video_url
 
 
+# Ark uses the same suffix at different input/output stages. The documented
+# family is authoritative even when the accompanying message is localized.
+_ARK_MEDIA_LOCI = {
+    'inputtext': 'input_text', 'inputimage': 'input_reference', 'inputvideo': 'input_reference',
+    'inputaudio': 'input_reference', 'outputimage': 'output_image', 'outputvideo': 'output_video',
+    'outputaudio': 'output_audio',
+}
+
+
 def _provider_error_field(error: object, field: str) -> str:
     if isinstance(error, dict):
         value = error.get(field)
@@ -32,6 +41,14 @@ def _provider_error_field(error: object, field: str) -> str:
 def _classify_provider_error(code: str, message: str) -> str:
     """Classify provider failures without conflating policy families."""
     code_low = code.casefold()
+    media, marker, subtype = code_low.partition('sensitivecontentdetected')
+    if marker and media in _ARK_MEDIA_LOCI:
+        if subtype == '.policyviolation':
+            return 'copyright_policy'
+        if subtype == '.privacyinformation':
+            return 'privacy'
+        if subtype:
+            return 'moderation'
     message_low = message.casefold()
     combined = f"{code_low} {message_low}"
     if "copyright" in combined:
@@ -62,6 +79,9 @@ def _classify_provider_error(code: str, message: str) -> str:
 def _classify_provider_error_locus(code: str) -> str:
     """Locate a provider failure from its structured code family."""
     code_low = code.casefold()
+    media, marker, _ = code_low.partition('sensitivecontentdetected')
+    if marker and media in _ARK_MEDIA_LOCI:
+        return _ARK_MEDIA_LOCI[media]
     if "inputtext" in code_low:
         return "input_text"
     if any(marker in code_low for marker in (
@@ -231,8 +251,15 @@ class SeedanceAPI:
         """通过火山引擎 Ark 官方 API 生成"""
         if task_id is None:
             from pipeline.provider_materials import material_plan
-            current_materials = material_plan(image_urls or [], image_role, live=True, strict_generated=True,
-                execution=(provider_materials or {}).get('execution'))
+            execution = (provider_materials or {}).get('execution')
+            try:
+                current_materials = material_plan(image_urls or [], image_role, live=True,
+                                                  strict_generated=True, execution=execution)
+            except (ValueError, OSError):
+                if ((execution or {}).get('successor_previs') or {}).get('transport') != 'quick_tunnel':
+                    raise
+                return {'status':'failed', 'error_type':'reference_validation',
+                        'error':'创建任务前续拍素材复核失败；请求未发送'}
             if current_materials != provider_materials:
                 return {'status': 'failed', 'error_type': 'reference_validation',
                         'error': '素材来源与已编译请求不一致；未提交生成'}
@@ -250,7 +277,7 @@ class SeedanceAPI:
                         return {"status": "failed", "error_type": "reference_validation", "error": str(exc)}
             content = [{"type": "text", "text": prompt}]
             if provider_materials is not None:
-                # 清单在预留预算前由生成器编译，保留官方原始 URL，不编码本地裁剪图。
+                # Recheck the frozen media plan before serializing exactly its operands.
                 current = current_materials
                 if current != provider_materials or reference_video is not None:
                     return {'status': 'failed', 'error_type': 'reference_validation',
@@ -286,7 +313,8 @@ class SeedanceAPI:
                 print(f"     [API] content items: {len(content)} (types: {[c['type'] for c in content]})")
                 if len(content) > 1:
                     print(f"     [API] image roles: {[c.get('role') for c in content if c['type']=='image_url']}")
-                resp = self.ark_client.content_generation.tasks.create(
+                resp = await asyncio.to_thread(
+                    self.ark_client.content_generation.tasks.create,
                     model=model,
                     content=content,
                     resolution=resolution,
@@ -329,30 +357,47 @@ class SeedanceAPI:
 
     async def _poll_ark(self, task_id: str, timeout: int) -> dict:
         """Poll an existing Ark task so recovery never needs to resubmit it."""
-        start_time = time.time()
-        wait = 10
+        start_time = time.monotonic()
+        wait = 10.0
         consecutive_errors = 0
         last_poll_failure: dict | None = None
 
-        while time.time() - start_time < timeout:
+        while True:
+            elapsed = time.monotonic() - start_time
+            if elapsed >= timeout:
+                break
             try:
-                result = self.ark_client.content_generation.tasks.get(task_id=task_id)
+                result = await asyncio.to_thread(
+                    self.ark_client.content_generation.tasks.get,
+                    task_id=task_id,
+                )
                 consecutive_errors = 0
                 status = result.status
 
                 if status == "succeeded":
+                    content = getattr(result, "content", None)
+                    video_url = getattr(content, "video_url", None) if content is not None else None
+                    if not video_url:
+                        return {
+                            "status": "failed",
+                            "provider_task_id": task_id,
+                            "error": "任务返回 succeeded 但缺少 video_url",
+                            "error_type": "invalid_provider_response",
+                        }
+                    last_frame_url = getattr(content, "last_frame_url", None)
+                    audio_url = getattr(content, "audio_url", None)
                     return {
                         "status": "succeeded",
                         "provider_task_id": task_id,
-                        "video_url": result.content.video_url,
-                        "last_frame_url": getattr(result.content, "last_frame_url", None),
-                        "audio_url": getattr(result.content, "audio_url", None),
+                        "video_url": video_url,
+                        "last_frame_url": last_frame_url,
+                        "audio_url": audio_url,
                         "provider_output": {
                             "task_id": task_id,
                             "model": getattr(result, 'model', None),
                             "created_at": getattr(result, 'created_at', None),
-                            "video_url": result.content.video_url,
-                            "last_frame_url": getattr(result.content, 'last_frame_url', None),
+                            "video_url": video_url,
+                            "last_frame_url": last_frame_url,
                         },
                     }
                 elif status in ("failed", "expired", "cancelled"):
@@ -372,11 +417,17 @@ class SeedanceAPI:
                 consecutive_errors += 1
                 if consecutive_errors >= 3:
                     return failure
-                await asyncio.sleep(0.25 * (2 ** (consecutive_errors - 1)))
+                remaining = max(0.0, timeout - (time.monotonic() - start_time))
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(0.25 * (2 ** (consecutive_errors - 1)), remaining))
                 continue
 
-            await asyncio.sleep(wait)
-            wait = min(wait * 1.5, 60)
+            remaining = max(0.0, timeout - (time.monotonic() - start_time))
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(wait, remaining))
+            wait = min(wait * 1.5, 60.0)
 
         return last_poll_failure or {
             "status": "pending",
@@ -389,106 +440,63 @@ class SeedanceAPI:
     def _failure_from_error(exc: Exception) -> dict:
         return {"status": "failed", **_provider_failure_payload(exc)}
 
-    # ─── fal.ai 路径 ───
-
-    async def _generate_fal(
-        self, prompt, duration, ratio, resolution, generate_audio, image_urls, timeout
-    ) -> dict:
-        """通过 fal.ai 生成 (备选路径)"""
-
-        # 确定 operation
-        if image_urls:
-            operation = "image-to-video" if len(image_urls) <= 2 else "reference-to-video"
-        else:
-            operation = "text-to-video"
-
-        model_path = f"bytedance/seedance-2.0/{operation}"
-        fal_url = f"https://queue.fal.run/{model_path}"
-
-        payload = {
-            "prompt": prompt,
-            "duration": str(duration),
-            "aspect_ratio": ratio,
-            "resolution": resolution,
-            "generate_audio": generate_audio,
-        }
-
-        if image_urls and operation == "image-to-video":
-            payload["image_url"] = image_urls[0]
-            if len(image_urls) > 1:
-                payload["end_image_url"] = image_urls[1]
-        elif image_urls and operation == "reference-to-video":
-            payload["reference_image_urls"] = image_urls[:9]
-
-        headers = {
-            "Authorization": f"Key {config.FAL_KEY}",
-            "Content-Type": "application/json",
-        }
-
-        try:
-            # Submit
-            resp = requests.post(fal_url, json=payload, headers=headers, timeout=30)
-            resp.raise_for_status()
-            data = resp.json()
-            request_id = data.get("request_id")
-
-            if not request_id:
-                # 同步返回
-                video_url = data.get("video", {}).get("url")
-                if video_url:
-                    return {"status": "succeeded", "video_url": video_url, "last_frame_url": None}
-                return {"status": "failed", "error": "No video in response", "error_type": "unknown"}
-
-            # Poll
-            status_url = f"https://queue.fal.run/{model_path}/requests/{request_id}/status"
-            result_url = f"https://queue.fal.run/{model_path}/requests/{request_id}"
-            start_time = time.time()
-            wait = 10
-
-            while time.time() - start_time < timeout:
-                status_resp = requests.get(status_url, headers=headers, timeout=15)
-                status_data = status_resp.json()
-                status = status_data.get("status")
-
-                if status == "COMPLETED":
-                    result_resp = requests.get(result_url, headers=headers, timeout=15)
-                    result_data = result_resp.json()
-                    video_url = result_data.get("video", {}).get("url")
-                    return {
-                        "status": "succeeded",
-                        "video_url": video_url,
-                        "last_frame_url": None,  # fal.ai 不支持
-                    }
-                elif status == "FAILED":
-                    error = status_data.get("error", "Unknown fal.ai error")
-                    return {"status": "failed", "error": str(error), "error_type": "unknown"}
-
-                await asyncio.sleep(wait)
-                wait = min(wait * 1.5, 60)
-
-            return {"status": "failed", "error": f"Timeout ({timeout}s)", "error_type": "timeout"}
-
-        except Exception as e:
-            return {"status": "failed", "error": str(e), "error_type": "unknown"}
-
     # ─── 工具方法 ───
 
-    @staticmethod
-    def _local_image_to_data_uri(filepath: str) -> str:
-        """将本地图片转为 base64 data URI"""
+    _ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+    _MAX_LOCAL_IMAGE_BYTES = 20 * 1024 * 1024
+
+    @classmethod
+    def _local_image_to_data_uri(cls, filepath: str) -> str:
+        """将本地图片转为 base64 data URI（限制图片扩展名、非符号链接与体积上限）"""
         import mimetypes
-        mime_type = mimetypes.guess_type(filepath)[0] or "image/jpeg"
-        with open(filepath, "rb") as f:
-            img_bytes = f.read()
+
+        path = Path(filepath)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"无效的本地参考图路径: {filepath!r}")
+        if path.suffix.lower() not in cls._ALLOWED_IMAGE_SUFFIXES:
+            raise ValueError(f"仅允许读取图片格式参考文件: {path.suffix!r}")
+        size = path.stat().st_size
+        if size <= 0 or size > cls._MAX_LOCAL_IMAGE_BYTES:
+            raise ValueError(f"本地参考图大小超出限制 ({size} bytes)")
+        mime_type = mimetypes.guess_type(str(path))[0] or "image/jpeg"
+        img_bytes = path.read_bytes()
         b64 = base64.b64encode(img_bytes).decode("utf-8")
         return f"data:{mime_type};base64,{b64}"
 
     async def download_video(self, video_url: str, save_path: str) -> str:
-        """下载生成的视频到本地 (URL 24h 过期, 必须立即下载)"""
-        Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-        resp = requests.get(video_url, stream=True, timeout=120)
-        resp.raise_for_status()
-        with open(save_path, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=8192):
-                f.write(chunk)
+        """下载生成的视频到本地 (URL 24h 过期, 必须立即下载，非阻塞线程 + 原子落盘)"""
+        return await asyncio.to_thread(self._download_video_sync, video_url, save_path)
+
+    @staticmethod
+    def _download_video_sync(video_url: str, save_path: str) -> str:
+        import tempfile
+        from urllib.parse import urlparse
+
+        parsed = urlparse(video_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"无效的视频下载 URL: {video_url!r}")
+        target = Path(save_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".part",
+        )
+        try:
+            with requests.get(video_url, stream=True, timeout=120) as resp:
+                resp.raise_for_status()
+                with os.fdopen(fd, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if chunk:
+                            f.write(chunk)
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            Path(tmp_name).unlink(missing_ok=True)
+            raise
         return save_path

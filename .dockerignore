@@ -1,0 +1,16 @@
+.git/
+.gitnexus/
+.pytest_cache/
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.env.*
+output/
+tests/
+docs/
+.DS_Store
+.agent/
+.claude/
+.codex/

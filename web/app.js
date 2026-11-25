@@ -4,18 +4,85 @@ const state = {
   currentRun: null,
   currentRunId: window.location.hash.slice(1),
   selectedShotId: null,
+  selectedTakeUrl: null,
+  draftEdits: {},
+  draftRunId: null,
   toastTimer: null,
+  eventSource: null,
+  streamedRunId: null,
 };
+
+const GENRE_PRESETS = [
+  {
+    id: "product_ad",
+    label: "产品广告",
+    aspect_ratio: "16:9",
+    style: "premium",
+    crew: "off",
+    delivery_mode: "reviewed",
+    pregen_anchors: true,
+    parallel_waves: true,
+    request: "15秒精品手冲咖啡品牌广告，从烘焙咖啡豆特写、水流注入滤杯到玻璃杯中琥珀色咖啡特写，光影质感高级克制",
+  },
+  {
+    id: "short_drama",
+    label: "短剧剧情",
+    aspect_ratio: "9:16",
+    style: "dramatic",
+    crew: "auto",
+    delivery_mode: "reviewed",
+    pregen_anchors: true,
+    parallel_waves: false,
+    request: "15秒都市悬疑竖屏短剧：雨夜咖啡馆窗边，女主翻开匿名信抬头对视门口撑黑伞的神秘人，情绪克制有张力",
+  },
+  {
+    id: "wuxia_action",
+    label: "武侠动作",
+    aspect_ratio: "16:9",
+    style: "cinematic",
+    crew: "wuxia",
+    delivery_mode: "reviewed",
+    pregen_anchors: true,
+    parallel_waves: false,
+    request: "15秒竹林武侠对决：青衫剑客与黑衣刀客在细雨竹林中迎面交锋，拔剑格挡火花四溅，收招落叶飘散",
+  },
+  {
+    id: "travel_vlog",
+    label: "旅行 Vlog",
+    aspect_ratio: "9:16",
+    style: "warm",
+    crew: "off",
+    delivery_mode: "normal",
+    pregen_anchors: false,
+    parallel_waves: true,
+    request: "15秒京都清晨旅行 Vlog：石板小巷晨光、街角抹茶甜品、鸭川河畔微风与微笑回眸，温暖胶片色调",
+  },
+  {
+    id: "science_explainer",
+    label: "科普解说",
+    aspect_ratio: "16:9",
+    style: "futuristic",
+    crew: "off",
+    delivery_mode: "normal",
+    pregen_anchors: false,
+    parallel_waves: true,
+    request: "15秒硬核科技科普：微距镜头穿梭芯片纳米晶体管阵列，光脉冲高速传输并在全息星图上点亮神经网络",
+  },
+];
 
 const elements = Object.fromEntries(
   [
-    "api-indicator", "api-label", "run-list", "run-count", "run-search", "page-title",
+    "api-indicator", "api-label", "cleanup-button", "run-list", "run-count", "run-search", "page-title",
     "empty-state", "run-workspace", "run-status", "run-id", "run-title", "run-request",
-    "resume-button", "download-button", "video-player", "video-placeholder", "preview-kind",
-    "meta-ratio", "meta-resolution", "meta-duration", "meta-style", "updated-time", "stage-label",
-    "stage-percent", "progress-bar", "shot-progress", "take-progress", "platforms-value",
-    "review-value", "run-error", "run-warnings", "export-list", "shot-count", "shot-list", "create-dialog",
-    "create-form", "ratio-options", "resolution-options", "style-select", "music-select",
+    "cancel-button", "authorize-button", "resume-button", "contact-sheet-button",
+    "export-fcpxml-button", "export-jianying-button", "download-button",
+    "back-to-final-button", "stream-badge", "video-player", "anchor-preview-img", "video-placeholder", "preview-kind",
+    "meta-ratio", "meta-resolution", "meta-duration", "meta-style", "meta-crew", "updated-time", "stage-label",
+    "stage-percent", "progress-bar", "shot-progress", "take-progress", "platforms-value", "strategy-value",
+    "review-value", "run-error", "run-warnings", "export-list", "anchor-panel", "anchor-sheet-img",
+    "anchor-sheet-open", "save-storyboard-button", "shot-count", "shot-list", "create-dialog", "create-form",
+    "preset-options", "ratio-options", "resolution-options", "style-select", "music-select",
+    "pregen-anchors-input", "parallel-waves-input", "plan-only-input",
     "platform-options", "form-error", "submit-run", "toast",
   ].map((id) => [id, document.getElementById(id)]),
 );
@@ -33,9 +100,11 @@ const statusLabels = {
 const stageLabels = {
   initialized: "准备工作区",
   storyboard_ready: "分镜已确认",
+  planning_ready: "分镜草稿待确认",
   generating: "生成镜头",
   generating_shots: "生成镜头",
   postprocessing: "后期处理",
+  delivery_ready: "交付已就绪",
   completed: "制作完成",
 };
 
@@ -117,13 +186,14 @@ function renderRunList() {
 
 function stageProgress(run) {
   if (run.status === "succeeded") return 100;
+  if (run.stage === "planning_ready") return 22;
   const total = run.progress.total;
   const complete = run.progress.completed;
   if (total > 0) return Math.min(90, 20 + Math.round((complete / total) * 65));
   return run.stage === "storyboard_ready" ? 18 : run.active ? 8 : 0;
 }
 
-function setVideo(url, label, poster = "") {
+function setVideo(url, label, poster = "", { anchorOnlyUrl = null } = {}) {
   const currentSource = elements["video-player"].getAttribute("src");
   if (url) {
     if (currentSource !== url) {
@@ -132,40 +202,138 @@ function setVideo(url, label, poster = "") {
       elements["video-player"].load();
     }
     elements["video-player"].hidden = false;
+    elements["anchor-preview-img"].hidden = true;
+    elements["video-placeholder"].hidden = true;
+    elements["preview-kind"].textContent = label;
+  } else if (anchorOnlyUrl) {
+    elements["video-player"].removeAttribute("src");
+    elements["video-player"].removeAttribute("poster");
+    elements["video-player"].hidden = true;
+    elements["anchor-preview-img"].src = anchorOnlyUrl;
+    elements["anchor-preview-img"].hidden = false;
     elements["video-placeholder"].hidden = true;
     elements["preview-kind"].textContent = label;
   } else {
     elements["video-player"].removeAttribute("src");
     elements["video-player"].removeAttribute("poster");
     elements["video-player"].hidden = true;
+    elements["anchor-preview-img"].hidden = true;
     elements["video-placeholder"].hidden = false;
     elements["preview-kind"].textContent = "等待素材";
   }
+  const showingSubView = Boolean(state.selectedShotId && state.currentRun?.assets?.final_url);
+  elements["back-to-final-button"].hidden = !showingSubView;
 }
 
 function selectShot(shot) {
-  if (!shot.video_url) return;
+  if (!shot.video_url && !shot.anchor_url) return;
   state.selectedShotId = shot.shot_id;
-  setVideo(shot.video_url, `镜头 ${String(shot.shot_id).padStart(2, "0")}`, shot.poster_url);
+  state.selectedTakeUrl = shot.video_url || null;
+  if (shot.video_url) {
+    setVideo(
+      shot.video_url,
+      `镜头 ${String(shot.shot_id).padStart(2, "0")}`,
+      shot.poster_url || shot.anchor_url || "",
+    );
+  } else {
+    setVideo(
+      null,
+      `镜头 ${String(shot.shot_id).padStart(2, "0")} · 预生成锚图`,
+      "",
+      { anchorOnlyUrl: shot.anchor_url },
+    );
+  }
   renderShots(state.currentRun.shots);
 }
 
+function backToFinal() {
+  if (!state.currentRun) return;
+  state.selectedShotId = null;
+  state.selectedTakeUrl = null;
+  renderRun(state.currentRun);
+}
+
+function closeRunStream() {
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+    state.streamedRunId = null;
+  }
+  if (elements["stream-badge"]) elements["stream-badge"].hidden = true;
+}
+
+function connectRunStream(runId) {
+  if (typeof window.EventSource !== "function" || !runId) return;
+  if (state.streamedRunId === runId && state.eventSource) return;
+  closeRunStream();
+  const source = new EventSource(`/api/runs/${encodeURIComponent(runId)}/events`);
+  state.eventSource = source;
+  state.streamedRunId = runId;
+  if (elements["stream-badge"]) elements["stream-badge"].hidden = false;
+  source.addEventListener("run", (event) => {
+    try {
+      const updated = JSON.parse(event.data);
+      if (updated.run_id !== state.currentRunId) return;
+      renderRun(updated);
+      const match = state.runs.find((item) => item.run_id === updated.run_id);
+      if (match) Object.assign(match, updated);
+      renderRunList();
+      if (!updated.active && ["succeeded", "failed", "interrupted"].includes(updated.status)) {
+        closeRunStream();
+      }
+    } catch {
+      // Ignore malformed frame and rely on polling fallback
+    }
+  });
+  source.onerror = () => {
+    closeRunStream();
+  };
+}
+
+async function redoFromShot(shotId) {
+  if (!state.currentRunId) return;
+  try {
+    const created = await requestJSON(
+      `/api/runs/${encodeURIComponent(state.currentRunId)}/shots/${encodeURIComponent(shotId)}/redo`,
+      { method: "POST", body: JSON.stringify({}) },
+    );
+    showToast(`已从第 ${shotId} 镜创建新重拍轮次`);
+    await loadRuns({ keepSelection: false });
+    await selectRun(created.run_id);
+  } catch (error) {
+    showToast(error.message);
+  }
+}
+
 function renderShots(shots) {
+  const activeEl = document.activeElement;
+  if (activeEl && elements["shot-list"].contains(activeEl) && activeEl.classList.contains("shot-draft-input")) {
+    return;
+  }
   elements["shot-list"].replaceChildren();
   elements["shot-count"].textContent = `${shots.length} 个镜头`;
+  const run = state.currentRun;
+  const canRedo = Boolean(run && !run.active && !run.can_edit_storyboard && run.options.delivery_mode !== "preview");
+  const canEdit = Boolean(run && run.can_edit_storyboard);
+  if (state.draftRunId !== run?.run_id) {
+    state.draftRunId = run?.run_id || null;
+    state.draftEdits = {};
+  }
 
   for (const shot of shots) {
+    const wrapper = createElement("div", "shot-item-wrap");
     const button = createElement(
       "button",
       `shot-item${shot.shot_id === state.selectedShotId ? " is-selected" : ""}`,
     );
     button.type = "button";
-    button.disabled = !shot.video_url;
+    button.disabled = !shot.video_url && !shot.anchor_url;
 
     const thumb = createElement("span", "shot-thumb tabular", String(shot.shot_id).padStart(2, "0"));
-    if (shot.poster_url) {
+    const previewImg = shot.poster_url || shot.anchor_url;
+    if (previewImg) {
       const image = document.createElement("img");
-      image.src = shot.poster_url;
+      image.src = previewImg;
       image.alt = `镜头 ${shot.shot_id}`;
       image.loading = "lazy";
       thumb.replaceChildren(image);
@@ -178,20 +346,85 @@ function renderShots(shots) {
 
     const copy = createElement("span", "shot-item-copy");
     const meta = createElement("span", "shot-item-meta");
+    const takeCount = shot.take_history?.length || 0;
     meta.append(
-      createElement("span", "", `Shot ${String(shot.shot_id).padStart(2, "0")}`),
+      createElement("span", "", `Shot ${String(shot.shot_id).padStart(2, "0")}${takeCount > 1 ? ` · ${takeCount} takes` : ""}`),
       createElement("span", "tabular", shot.duration ? `${shot.duration}s` : statusLabels[shot.status] || shot.status),
     );
+    const statusSummary = shot.status === "success" && shot.semantic_accepted !== true
+      ? `${shot.review_warnings?.length ? "已生成·有审查警告" : "已生成·内容待验收"} · 技术 ${shot.technical_quality_score || 0} 分`
+      : `${statusLabels[shot.status] || shot.status} · ${shot.quality_score || 0} 分`;
     copy.append(
       meta,
       createElement("strong", "", shot.scene_description || shot.primary_action || "等待分镜内容"),
-      createElement("span", "", shot.status === "success" && shot.semantic_accepted !== true
-        ? `${shot.review_warnings?.length ? "已生成·有审查警告" : "已生成·内容待验收"} · 技术 ${shot.technical_quality_score || 0} 分`
-        : `${statusLabels[shot.status] || shot.status} · ${shot.quality_score || 0} 分`),
+      createElement("span", "", shot.errors?.length ? `${statusSummary} · ${shot.errors[shot.errors.length - 1]}` : statusSummary),
     );
     button.append(thumb, copy);
-    if (shot.video_url) button.addEventListener("click", () => selectShot(shot));
-    elements["shot-list"].append(button);
+    if (shot.video_url || shot.anchor_url) button.addEventListener("click", () => selectShot(shot));
+    wrapper.append(button);
+
+    if (canEdit && Number.isInteger(Number(shot.shot_id))) {
+      const sid = String(shot.shot_id);
+      const draft = state.draftEdits[sid] || {};
+      const editor = createElement("div", "shot-draft-editor");
+      const fields = [
+        ["scene_description", "画面描述", shot.scene_description || "", 2],
+        ["prompt_en", "英文生成 Prompt", shot.prompt_en || "", 2],
+        ["subtitle_text", "旁白 / 字幕（选填）", shot.subtitle_text || "", 1],
+      ];
+      for (const [key, labelText, initialValue, rows] of fields) {
+        const fieldWrap = createElement("label", "shot-draft-field");
+        fieldWrap.append(createElement("span", "", labelText));
+        const input = document.createElement("textarea");
+        input.className = "shot-draft-input";
+        input.rows = rows;
+        input.value = draft[key] ?? initialValue;
+        input.addEventListener("input", () => {
+          state.draftEdits[sid] = { ...(state.draftEdits[sid] || {}), [key]: input.value };
+        });
+        fieldWrap.append(input);
+        editor.append(fieldWrap);
+      }
+      wrapper.append(editor);
+    }
+
+    const actionsRow = createElement("div", "shot-actions-row");
+    const playableTakes = (shot.take_history || []).filter((t) => t.video_url);
+    if (playableTakes.length > 1) {
+      playableTakes.forEach((take, idx) => {
+        const isCurrentTake = state.selectedShotId === shot.shot_id && state.selectedTakeUrl === take.video_url;
+        const takeBtn = createElement(
+          "button",
+          `shot-take-pill${isCurrentTake ? " is-active" : ""}`,
+          `T${idx + 1}${take.disposition === "accepted" ? " ✓" : ""}`,
+        );
+        takeBtn.type = "button";
+        takeBtn.title = `预览 Take ${idx + 1} (${take.disposition || "recorded"}, ${take.quality_score || 0}分)`;
+        takeBtn.addEventListener("click", () => {
+          state.selectedShotId = shot.shot_id;
+          state.selectedTakeUrl = take.video_url;
+          setVideo(
+            take.video_url,
+            `镜头 ${String(shot.shot_id).padStart(2, "0")} · Take ${idx + 1}`,
+            shot.poster_url || shot.anchor_url || "",
+          );
+          renderShots(state.currentRun.shots);
+        });
+        actionsRow.append(takeBtn);
+      });
+    }
+    if (canRedo && Number.isInteger(Number(shot.shot_id))) {
+      const redoBtn = createElement("button", "shot-redo-btn", "从本镜重拍");
+      redoBtn.type = "button";
+      redoBtn.title = `保留此前已验收镜头，从第 ${shot.shot_id} 镜新建重拍轮次`;
+      redoBtn.addEventListener("click", () => redoFromShot(shot.shot_id));
+      actionsRow.append(redoBtn);
+    }
+    if (actionsRow.childElementCount > 0) {
+      wrapper.append(actionsRow);
+    }
+
+    elements["shot-list"].append(wrapper);
   }
 }
 
@@ -220,21 +453,50 @@ function renderRun(run) {
   elements["run-title"].textContent = run.title || run.request || "未命名任务";
   elements["run-request"].textContent = run.request;
 
+  elements["cancel-button"].hidden = !run.can_cancel;
+  elements["authorize-button"].hidden = !run.can_authorize;
+  elements["save-storyboard-button"].hidden = !run.can_edit_storyboard;
   elements["resume-button"].hidden = !run.can_resume;
+  elements["contact-sheet-button"].hidden = !run.assets.contact_sheet_url;
+  elements["contact-sheet-button"].href = run.assets.contact_sheet_url || "#";
+  elements["export-fcpxml-button"].hidden = !run.assets.fcpxml_url;
+  elements["export-fcpxml-button"].href = run.assets.fcpxml_url || "#";
+  elements["export-jianying-button"].hidden = !run.assets.jianying_url;
+  elements["export-jianying-button"].href = run.assets.jianying_url || "#";
   elements["download-button"].hidden = !run.assets.final_url;
   elements["download-button"].href = run.assets.final_url || "#";
   elements["download-button"].setAttribute("download", `${run.title || run.run_id}${preview ? "-预览片" : ""}.mp4`);
 
+  if (run.active) connectRunStream(run.run_id);
+  else if (state.streamedRunId === run.run_id) closeRunStream();
+
   const defaultShot = run.shots.find((shot) => shot.video_url);
+  const firstAnchorShot = run.shots.find((shot) => shot.anchor_url);
   if (!state.selectedShotId || !run.shots.some((shot) => shot.shot_id === state.selectedShotId)) {
     state.selectedShotId = null;
-    setVideo(run.assets.final_url || defaultShot?.video_url, run.assets.final_url ? (preview ? "预览成片·内容待验收" : "最终成片") : "最新镜头", run.assets.poster_url);
+    state.selectedTakeUrl = null;
+    if (run.assets.final_url || defaultShot?.video_url) {
+      setVideo(
+        run.assets.final_url || defaultShot?.video_url,
+        run.assets.final_url ? (preview ? "预览成片·内容待验收" : "最终成片") : "最新镜头",
+        run.assets.poster_url || firstAnchorShot?.anchor_url || "",
+      );
+    } else if (firstAnchorShot?.anchor_url) {
+      setVideo(null, "预生成关键帧锚图", "", { anchorOnlyUrl: firstAnchorShot.anchor_url });
+    } else {
+      setVideo(null, "等待素材");
+    }
   }
 
   elements["meta-ratio"].textContent = run.options.aspect_ratio;
   elements["meta-resolution"].textContent = run.options.resolution;
   elements["meta-duration"].textContent = run.total_duration ? `${run.total_duration}s` : "-";
   elements["meta-style"].textContent = run.options.style;
+  const crewLabels = {auto: "自动选派", action: "动作指导", wuxia: "动作指导与武术指导", off: "未启用"};
+  const selection = crewLabels[run.options.crew] || "无岗位记录";
+  elements["meta-crew"].textContent = run.options.crew === "auto" && run.assigned_crew
+    ? `${selection} · ${crewLabels[run.assigned_crew] || run.assigned_crew}`
+    : selection;
   elements["updated-time"].textContent = formatTime(run.updated_at);
   elements["stage-label"].textContent = stageLabels[run.stage] || run.stage;
 
@@ -242,11 +504,23 @@ function renderRun(run) {
   elements["stage-percent"].textContent = `${percent}%`;
   elements["progress-bar"].style.width = `${percent}%`;
   elements["shot-progress"].textContent = `${run.progress.completed} / ${run.progress.total}`;
-  elements["take-progress"].textContent = `${run.budget.used} / ${run.budget.limit ?? "-"}`;
+  const est = run.budget.estimated ? ` · 预计 ${run.budget.estimated}` : "";
+  elements["take-progress"].textContent = `${run.budget.used} / ${run.budget.limit ?? "-"}${est}`;
   elements["platforms-value"].textContent = run.options.platforms.map((item) => platformLabels[item] || item).join(", ") || "-";
+  const policyText = run.options.take_policy === "single_pass" ? "单次直出" : "优先完成";
+  const anchorText = run.options.pregen_anchors ? "前置锚图" : "直出视频";
+  const waveText = run.options.parallel_waves === false ? "严格串行" : "波次并行";
+  elements["strategy-value"].textContent = `${policyText} · ${anchorText} · ${waveText}`;
   elements["review-value"].textContent = preview ? "内容待验收（预览模式）" : normal ? "正常模式 · 一般问题带警告继续" : "严格模式 · 发现问题即停止";
   elements["run-warnings"].hidden = !warnings.length;
   elements["run-warnings"].querySelector("ul").replaceChildren(...warnings.map((w) => createElement("li", "", w)));
+
+  const hasSheet = Boolean(run.assets.contact_sheet_url);
+  elements["anchor-panel"].hidden = !hasSheet;
+  if (hasSheet) {
+    elements["anchor-sheet-img"].src = run.assets.contact_sheet_url;
+    elements["anchor-sheet-open"].href = run.assets.contact_sheet_url;
+  }
 
   elements["run-error"].hidden = !run.error;
   elements["run-error"].querySelector("p").textContent = run.error || "";
@@ -300,7 +574,34 @@ function addSegmentedOptions(container, name, values, selected) {
   }
 }
 
+function applyGenrePreset(preset) {
+  const formEl = elements["create-form"];
+  if (!formEl) return;
+  formEl.elements.request.value = preset.request;
+  const ratioRadio = formEl.querySelector(`input[name="aspect_ratio"][value="${preset.aspect_ratio}"]`);
+  if (ratioRadio) ratioRadio.checked = true;
+  if (formEl.elements.style) formEl.elements.style.value = preset.style;
+  if (formEl.elements.crew) formEl.elements.crew.value = preset.crew;
+  if (formEl.elements.delivery_mode) formEl.elements.delivery_mode.value = preset.delivery_mode;
+  if (elements["pregen-anchors-input"]) elements["pregen-anchors-input"].checked = Boolean(preset.pregen_anchors);
+  if (elements["parallel-waves-input"]) elements["parallel-waves-input"].checked = Boolean(preset.parallel_waves);
+  for (const btn of elements["preset-options"].querySelectorAll(".preset-chip")) {
+    btn.classList.toggle("is-selected", btn.dataset.presetId === preset.id);
+  }
+  showToast(`已套用「${preset.label}」模板`);
+}
+
 function renderFormOptions(config) {
+  if (elements["preset-options"]) {
+    elements["preset-options"].replaceChildren();
+    for (const preset of GENRE_PRESETS) {
+      const chip = createElement("button", "preset-chip", preset.label);
+      chip.type = "button";
+      chip.dataset.presetId = preset.id;
+      chip.addEventListener("click", () => applyGenrePreset(preset));
+      elements["preset-options"].append(chip);
+    }
+  }
   addSegmentedOptions(elements["ratio-options"], "aspect_ratio", config.aspect_ratios, "16:9");
   addSegmentedOptions(elements["resolution-options"], "resolution", config.resolutions, "480p");
 
@@ -312,6 +613,11 @@ function renderFormOptions(config) {
     elements["style-select"].append(option);
   }
 
+  const defaultMusicOption = elements["music-select"].querySelector('option[value=""]');
+  elements["music-select"].replaceChildren();
+  if (defaultMusicOption) {
+    elements["music-select"].append(defaultMusicOption);
+  }
   for (const music of config.music) {
     const option = document.createElement("option");
     option.value = music.value;
@@ -329,6 +635,12 @@ function renderFormOptions(config) {
     input.checked = ["youtube", "tiktok"].includes(platform);
     label.append(input, createElement("span", "", platformLabels[platform] || platform));
     elements["platform-options"].append(label);
+  }
+  if (elements["pregen-anchors-input"]) {
+    elements["pregen-anchors-input"].checked = Boolean(config.anchor_pregen_enabled);
+  }
+  if (elements["parallel-waves-input"]) {
+    elements["parallel-waves-input"].checked = config.parallel_wave_execution !== false;
   }
 }
 
@@ -350,9 +662,15 @@ async function submitCreate(event) {
     aspect_ratio: form.get("aspect_ratio"),
     resolution: form.get("resolution"),
     style: form.get("style"),
+    crew: form.get("crew"),
     music: form.get("music"),
     paid_take_budget: form.get("paid_take_budget"),
     delivery_mode: form.get("delivery_mode"),
+    motion_control: form.get("motion_control"),
+    take_policy: form.get("take_policy"),
+    pregen_anchors: form.get("pregen_anchors") === "1",
+    parallel_waves: form.get("parallel_waves") === "1",
+    plan_only: form.get("plan_only") === "1",
     platforms: form.getAll("platforms"),
   };
 
@@ -366,7 +684,7 @@ async function submitCreate(event) {
     renderFormOptions(state.config);
     await loadRuns({ keepSelection: true });
     await selectRun(run.run_id);
-    showToast("任务已开始");
+    showToast(payload.plan_only ? "已启动分镜草稿规划（不扣视频费）" : "任务已开始");
   } catch (error) {
     elements["form-error"].textContent = error.message;
     elements["form-error"].hidden = false;
@@ -401,7 +719,7 @@ async function refresh() {
 async function init() {
   try {
     state.config = await requestJSON("/api/config");
-    elements["api-indicator"].classList.add(state.config.api_ready ? "ready" : "");
+    elements["api-indicator"].classList.toggle("ready", Boolean(state.config.api_ready));
     elements["api-label"].textContent = state.config.api_ready ? "生成服务已就绪" : "尚未配置 API Key";
     renderFormOptions(state.config);
     await loadRuns({ keepSelection: Boolean(state.currentRunId) });
@@ -410,8 +728,119 @@ async function init() {
   }
 
   window.setInterval(() => {
-    if (!document.hidden && state.currentRunId) loadRun(state.currentRunId).catch(() => {});
+    if (document.hidden) return;
+    if (state.currentRunId) loadRun(state.currentRunId).catch(() => {});
+    requestJSON("/api/runs")
+      .then((payload) => {
+        state.runs = payload.runs;
+        renderRunList();
+      })
+      .catch(() => {});
   }, 3000);
+}
+
+async function runCleanup() {
+  elements["cleanup-button"].disabled = true;
+  try {
+    const preview = await requestJSON("/api/maintenance/cleanup", {
+      method: "POST",
+      body: JSON.stringify({ keep_latest: 20, older_than_days: 0, failed_only: true, dry_run: true }),
+    });
+    const count = preview.removed?.length || 0;
+    if (!count) {
+      showToast("没有可清理的旧失败工作区");
+      return;
+    }
+    const mb = (preview.reclaimed_bytes / (1024 * 1024)).toFixed(1);
+    if (!window.confirm(`将清理 ${count} 个旧的未完成/失败工作区（预计释放 ${mb} MB，运行中任务自动跳过）。确认执行？`)) {
+      return;
+    }
+    const applied = await requestJSON("/api/maintenance/cleanup", {
+      method: "POST",
+      body: JSON.stringify({ keep_latest: 20, older_than_days: 0, failed_only: true, dry_run: false }),
+    });
+    showToast(`已清理 ${applied.removed.length} 个工作区，释放 ${(applied.reclaimed_bytes / (1024 * 1024)).toFixed(1)} MB`);
+    await loadRuns({ keepSelection: true });
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    elements["cleanup-button"].disabled = false;
+  }
+}
+
+async function cancelCurrentRun() {
+  if (!state.currentRunId) return;
+  if (!window.confirm("确认立即停止当前正在运行的任务？（已完成的镜头成果会被保留）")) return;
+  elements["cancel-button"].disabled = true;
+  try {
+    const updated = await requestJSON(
+      `/api/runs/${encodeURIComponent(state.currentRunId)}/cancel`,
+      { method: "POST" },
+    );
+    renderRun(updated);
+    showToast("已请求停止任务");
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    elements["cancel-button"].disabled = false;
+  }
+}
+
+async function saveStoryboardDraft() {
+  if (!state.currentRunId || !state.currentRun) return;
+  const patches = Object.entries(state.draftEdits).map(([shotId, fields]) => ({
+    shot_id: Number(shotId),
+    ...fields,
+  }));
+  if (!patches.length) {
+    showToast("当前分镜草稿没有未保存的修改");
+    return;
+  }
+  elements["save-storyboard-button"].disabled = true;
+  try {
+    const updated = await requestJSON(
+      `/api/runs/${encodeURIComponent(state.currentRunId)}/storyboard`,
+      { method: "PATCH", body: JSON.stringify({ shots: patches }) },
+    );
+    state.draftEdits = {};
+    renderRun(updated);
+    showToast("分镜草稿修改已保存");
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    elements["save-storyboard-button"].disabled = false;
+  }
+}
+
+async function authorizeCurrentRun() {
+  if (!state.currentRunId || !state.currentRun) return;
+  if (Object.keys(state.draftEdits).length > 0) {
+    await saveStoryboardDraft();
+  }
+  const defaultBudget = Math.max(1, state.currentRun.shots?.length || 1);
+  const entered = window.prompt(
+    `确认授权并启动付费视频生成。请输入本次允许的最大付费 Take 上限：`,
+    String(defaultBudget),
+  );
+  if (entered === null) return;
+  const parsed = Number.parseInt(entered.trim(), 10);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    showToast("付费 Take 上限必须为正整数");
+    return;
+  }
+  elements["authorize-button"].disabled = true;
+  try {
+    const updated = await requestJSON(
+      `/api/runs/${encodeURIComponent(state.currentRunId)}/authorize`,
+      { method: "POST", body: JSON.stringify({ paid_take_budget: parsed }) },
+    );
+    renderRun(updated);
+    showToast(`已授权 ${parsed} 次 Take 预算，开始视频生成`);
+  } catch (error) {
+    showToast(error.message);
+  } finally {
+    elements["authorize-button"].disabled = false;
+  }
 }
 
 document.getElementById("new-run-button").addEventListener("click", openCreateDialog);
@@ -420,6 +849,11 @@ document.getElementById("empty-new-button").addEventListener("click", openCreate
 document.getElementById("close-dialog").addEventListener("click", closeCreateDialog);
 document.getElementById("cancel-dialog").addEventListener("click", closeCreateDialog);
 document.getElementById("refresh-button").addEventListener("click", refresh);
+elements["back-to-final-button"].addEventListener("click", backToFinal);
+elements["cleanup-button"].addEventListener("click", runCleanup);
+elements["cancel-button"].addEventListener("click", cancelCurrentRun);
+elements["authorize-button"].addEventListener("click", authorizeCurrentRun);
+elements["save-storyboard-button"].addEventListener("click", saveStoryboardDraft);
 elements["resume-button"].addEventListener("click", resumeCurrentRun);
 elements["run-search"].addEventListener("input", renderRunList);
 elements["create-form"].addEventListener("submit", submitCreate);

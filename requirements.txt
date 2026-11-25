@@ -2,7 +2,6 @@
 
 # ─── Seedance API ───
 volcengine-python-sdk[ark]        # 火山引擎 Ark SDK (pip install 'volcengine-python-sdk[ark]')
-fal-client>=0.4.0                 # fal.ai (备选路径, 可选)
 
 # ─── LLM (分镜生成) ───
 openai>=1.0.0                     # LLM 调用
@@ -22,6 +21,7 @@ Pillow>=10.0.0
 
 # ─── 通用 ───
 requests>=2.31.0
+httpx>=0.25.0                     # 参考视频远端 HEAD/GET 校验
 python-dotenv>=1.0.0
 pydantic>=2.0.0                     # 分镜与可恢复运行状态契约
 jsonschema>=4.18.0                  # 同源创作schema的完整解码校验（测试已使用）

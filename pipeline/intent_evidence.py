@@ -142,6 +142,10 @@ def decode_intent_evidence(value: dict, request: str, style_input: str | None = 
         if isinstance(result.get(name), dict):
             fields.append((result[name], 'evidence', [name, 'evidence'],
                            style_input if name == 'creative_direction' else None))
+    interaction = result.get('interaction_duration_requirement')
+    if isinstance(interaction, dict):
+        fields.append((interaction, 'evidence',
+                       ['interaction_duration_requirement', 'evidence'], None))
     if isinstance(result.get('completion_goals'), list):
         fields.extend((goal, 'evidence', ['completion_goals', i, 'evidence'], None)
             for i, goal in enumerate(result['completion_goals']) if isinstance(goal, dict))
@@ -149,3 +153,95 @@ def decode_intent_evidence(value: dict, request: str, style_input: str | None = 
         if key in parent:
             parent[key] = _decode(parent[key], catalog, request, style, location)
     return result
+
+
+def evidence_duration_seconds(value: Evidence | dict | None) -> set[float]:
+    """Return explicit, unit-bound durations without interpreting subject matter."""
+    if isinstance(value, str):
+        texts = [value]
+    elif isinstance(value, EvidenceSelection):
+        texts = [segment.text for segment in value.segments]
+    elif isinstance(value, dict):
+        try:
+            selection = EvidenceSelection.model_validate(value)
+        except ValueError:
+            return set()
+        texts = [segment.text for segment in selection.segments]
+    else:
+        return set()
+    seconds = set()
+    compound = re.compile(
+        r'(?<![\d.])(\d+(?:\.\d+)?)\s*分钟\s*'
+        r'(\d+(?:\.\d+)?)\s*秒(?:钟)?', re.I)
+    pattern = re.compile(
+        r'(?<![\d.])(\d+(?:\.\d+)?)\s*'
+        r'(秒(?:钟)?|s(?:ec(?:ond)?s?)?|分钟|min(?:ute)?s?)', re.I)
+    for text in texts:
+        occupied = []
+        for match in compound.finditer(text):
+            seconds.add(float(match.group(1)) * 60 + float(match.group(2)))
+            occupied.append(match.span())
+        for match in pattern.finditer(text):
+            if any(left <= match.start() and match.end() <= right
+                   for left, right in occupied):
+                continue
+            number = float(match.group(1))
+            unit = match.group(2).lower()
+            seconds.add(number * 60 if unit.startswith(('分', 'min')) else number)
+    return seconds
+
+
+def duration_evidence_supports(value: Evidence | dict | None, seconds: float) -> bool:
+    """Reject explicit Arabic-number conflicts; leave other language to semantics."""
+    candidates = evidence_duration_seconds(value)
+    return not candidates or any(abs(candidate - seconds) <= 1e-6
+                                 for candidate in candidates)
+
+
+def quantified_duration_candidates(text: str) -> list[dict]:
+    """Locate quantified continuity claims without deciding what they describe."""
+    if not isinstance(text, str):
+        return []
+    number = r'(\d+(?:\.\d+)?)\s*(秒(?:钟)?|s(?:ec(?:ond)?s?)?|分钟|min(?:ute)?s?)'
+    qualifier = r'(?:至少|不少于|不低于|约|大约|about|at\s+least)?\s*'
+    markers = {
+        'cumulative': r'(?:累计|累积|合计|cumulative(?:ly)?)',
+        'continuous': r'(?:连续|不间断|continuously|continuous(?:ly)?)',
+    }
+    found = {}
+    for mode, marker in markers.items():
+        patterns = (re.compile(marker + r'\s*' + qualifier + number, re.I),
+                    re.compile(number + r'\s*' + marker, re.I))
+        for pattern in patterns:
+            for match in pattern.finditer(text):
+                groups = match.groups()
+                numeric = next((i for i, item in enumerate(groups)
+                                if item and re.fullmatch(r'\d+(?:\.\d+)?', item)), None)
+                if numeric is None:
+                    continue
+                value, unit = float(groups[numeric]), groups[numeric + 1].lower()
+                start, end = match.span()
+                found[(start, end)] = {
+                    'claim_id': f'request:{start}:{end}', 'source': 'request',
+                    'start': start, 'end': end, 'text': text[start:end],
+                    'seconds': value * 60 if unit.startswith(('分', 'min')) else value,
+                    'mode': mode,
+                }
+    return [found[key] for key in sorted(found)]
+
+
+def evidence_covers_request_span(value: Evidence | dict | None,
+                                 start: int, end: int, request: str) -> bool:
+    """Require a decoded goal reference to cover the classified source claim."""
+    if isinstance(value, dict):
+        try:
+            value = EvidenceSelection.model_validate(value)
+        except ValueError:
+            return False
+    if isinstance(value, str):
+        positions = [match.span() for match in re.finditer(re.escape(value), request)]
+        return len(positions) == 1 and positions[0][0] <= start and positions[0][1] >= end
+    if not isinstance(value, EvidenceSelection):
+        return False
+    return any(segment.source == 'request' and segment.start <= start
+               and segment.end >= end for segment in value.segments)

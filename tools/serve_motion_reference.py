@@ -5,10 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import re
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
-
-from tools.publish_motion_reference import prepare_upload
 
 
 def reference_server(payload: bytes, digest: str, port: int = 0) -> HTTPServer:
@@ -77,7 +75,7 @@ def reference_server(payload: bytes, digest: str, port: int = 0) -> HTTPServer:
                 except (BrokenPipeError, ConnectionResetError, TimeoutError):
                     return
 
-    return HTTPServer(("127.0.0.1", port), Handler)
+    return ThreadingHTTPServer(("127.0.0.1", port), Handler)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -85,6 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args(argv)
+    from tools.publish_motion_reference import prepare_upload
     plan, payload = prepare_upload(args.package)
     with reference_server(payload, plan["sha256"], args.port) as server:
         print(json.dumps({"local_url": f"http://127.0.0.1:{server.server_port}/{plan['object_filename']}",

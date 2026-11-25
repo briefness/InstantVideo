@@ -208,6 +208,10 @@ def append_guidance(shot: dict, refs: list[str], role: str | None, tail: str | N
         raise ValueError('空间示意缺少可兼容的实际观察参考；未替换原素材')
     from pipeline.provider_materials import material_plan
     combined = [*refs, str(materialize_guidance(shot, root))]
+    if (shot.get('successor_previs') or {}).get('score',{}).get('render_operation')=='modeled_successor':
+        # Each logical observation has a static operand. The formal compiler
+        # binds the signed pixels and checks the final image count before reservation.
+        return combined, role
     # 上游多个定位可能属于同一个原视频；上限按供应商实际素材清单核对。
     if material_plan(combined, role) is None and len(combined) > 9:
         raise ValueError('空间示意与现有参考超出图片上限；未删除参考或提交')
@@ -220,7 +224,8 @@ def guidance_instruction(shot: dict) -> str:
         return ''
     from pipeline import spatial_observation
     if bound['version'] == spatial_observation.VERSION:
-        return spatial_observation.instruction(bound)
+        modeled = (shot.get('successor_previs') or {}).get('score',{}).get('render_operation')=='modeled_successor'
+        return spatial_observation.instruction(bound, static_appearance=modeled)
     labels = '; '.join(f"{i}A={x['entity']}; {i}B={x['target_entity']} ({x['relation']})"
                        for i, x in enumerate(bound['items'], 1))
     return ('Use the attached SPATIAL GUIDE only to disambiguate the existing local action destination. '

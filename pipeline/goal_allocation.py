@@ -172,6 +172,8 @@ def validate_intents(intents: list[dict], goals: dict) -> None:
 def validate_coverage(storyboard: dict, goals: dict) -> None:
     """跨镜、跨批合并后核对来源守恒；不从关键词推断完成。"""
     validate_scopes(storyboard)
+    if len(storyboard['shots']) < 2 and any(g.get('review_scope') == 'cut' for g in goals.values()):
+        raise ValueError('切镜目标至少需要两个镜头')
     spans = {ref: [] for ref in goals}
     for shot in storyboard['shots']:
         if shot.get('completion_policy') != POLICY:
@@ -192,6 +194,9 @@ def validate_coverage(storyboard: dict, goals: dict) -> None:
             end = max(end, stop)
         if goal['goal'][end:].strip():
             raise ValueError('全片未承接必要目标：' + ref)
+    if any(g.get('review_scope') in ('cut', 'film') for g in goals.values()):
+        from pipeline.review_schedule import scheduled_goals
+        scheduled_goals(storyboard)
 
 
 def completion_criteria(shot: dict, intents: list[dict]) -> dict:
@@ -206,6 +211,14 @@ def completion_criteria(shot: dict, intents: list[dict]) -> dict:
                 'beat_ids': [], 'actors': [], 'targets': [],
                 'action': requirement_text(item, goals),
                 'source': {k: v for k, v in item.items() if k != 'scope'}})
+            extent = goals[item['reference']].get('review_scope')
+            if extent in ('cut', 'film'):
+                criterion['review_scope'] = extent
+            if extent in ('cut', 'film') or ('scope' in item and shot.get('execution_semantics') == 'intent-bounded-v1'):
+                unit = {'shot_id':shot['shot_id'], 'beat_index':index-1, 'actor':beat['actor'],
+                        'target':beat.get('target','')}
+                unit.update({k:beat[k] for k in ('activity','response_kind') if beat.get(k)})
+                criterion.setdefault('local_units', []).append(unit)
             if 'scope' in item:
                 scope = {'shot_id': shot['shot_id'], 'units': deepcopy(item['scope'])}
                 if criterion.get('execution_scope', scope) != scope:

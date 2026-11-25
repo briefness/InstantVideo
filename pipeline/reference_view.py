@@ -132,9 +132,8 @@ def view_instruction(context: dict) -> str:
         'Bind every region_entity to the visible subject parts, objects and working area needed by '
         'that framing, all inside the window. Return view_window=null when the view requires unseen '
         'content, a different viewpoint, or loss of necessary action space. '
-        'Execution uses the complete official original video plus a timestamp and this view window '
-        'as reference guidance. No cropped pixels are sent as a first frame, and this proposal cannot '
-        'guarantee the generated framing. The actual output still has to meet camera_plan. '
+        'The timestamp and view window identify the selected source observation. This proposal '
+        'does not lock the first frame. The actual output still has to meet camera_plan. '
         + SELECTION_INSTRUCTION
     )
 

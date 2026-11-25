@@ -72,6 +72,36 @@ def test_https_url_syntax_validation_is_offline():
     socket.getaddrinfo.assert_not_called()
 
 
+def test_registered_tunnel_without_dns_answer_can_wait_on_same_hostname(monkeypatch):
+    lookup = Mock(side_effect=socket.gaierror(socket.EAI_NONAME,'not found'))
+    monkeypatch.setattr(socket,'getaddrinfo',lookup)
+    with pytest.raises(remote.ReferenceNotReady):
+        remote.verify_reference_video_url('https://one.trycloudflare.com/clip.mp4', DIGEST)
+    lookup.assert_called_once()
+
+
+@pytest.mark.parametrize('owner,address,allowed', [
+    ('one.trycloudflare.com.','93.184.216.34',True),
+    ('one.trycloudflare.com.','127.0.0.1',False),
+    ('other.trycloudflare.com.','93.184.216.34',False),
+])
+def test_quick_tunnel_fake_ip_uses_only_public_answers_for_same_name(monkeypatch, owner, address, allowed):
+    import httpx
+    host = 'one.trycloudflare.com'
+    monkeypatch.setattr(socket,'getaddrinfo',lambda *a,**kw:[
+        (socket.AF_INET,socket.SOCK_STREAM,6,'',('198.18.0.9',443))])
+    def answer(url, **options):
+        assert url=='https://cloudflare-dns.com/dns-query' and options['params']['name']==host
+        return SimpleNamespace(raise_for_status=lambda:None,
+                               json=lambda:{'Answer':[{'type':1,'name':owner,'data':address}]})
+    monkeypatch.setattr(httpx,'get',answer)
+    if allowed:
+        assert remote._resolve_public_address(host)==address
+    else:
+        with pytest.raises(ValueError):
+            remote._resolve_public_address(host)
+
+
 def test_explicit_public_dns_pin_preserves_hostname_tls(transport, monkeypatch):
     _, _, _, factory = transport
     monkeypatch.setenv("MOTION_REFERENCE_DNS_PIN", "media.example.com=104.16.230.132")

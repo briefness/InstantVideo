@@ -25,7 +25,10 @@ def planner(calls):
     def create(**request):
         calls.append(request)
         context = json.loads(request['messages'][-1]['content'])
+        from pipeline.successor_previs import CHANNELS
+        keys = {f'b{i}':{k:[0,0] for k in CHANNELS} for i,_ in enumerate(context.get('performance_beats',[]),1)}
         return completion({'compatible': True, 'reason': 'Explicit offline compatibility fixture.',
+            **({'motion_keys':keys} if keys else {}),
             'entry_action': None, 'view_window': None,
             'observed_motion': {'summary': 'Explicit offline motion annotation.',
                 'sample_indices': [1, len(context['temporal_evidence']['sources'][0]['frames'])]},

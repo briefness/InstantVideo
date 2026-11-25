@@ -7,10 +7,7 @@ from copy import deepcopy
 from bisect import bisect_left, bisect_right
 from pipeline.action_results import required_outcomes, incidental_changes, functional_outcomes
 from pipeline.motion_timing import motion_timing_projection, motion_timing_instruction, PHRASE_SCOPE
-
-
-OBSERVED_TIMES = ('observed_start_seconds', 'observed_effect_seconds',
-                  'observed_reaction_seconds', 'observed_end_seconds')
+from pipeline.sampled_timing import SECOND_FIELDS as OBSERVED_TIMES, resolve_samples, activity_observations
 
 
 def local_event_execution(shot: dict) -> bool:
@@ -53,6 +50,12 @@ def performance_projection(shot: dict) -> dict:
                if shot.get('result_admission') == 'reviewed-results-v1' else {})}
     if shot.get('execution_semantics') == 'intent-bounded-v1':
         policy['time_basis'] = 'sample-bounds-v1'
+    if shot.get('timing_observation') is not None:
+        if (shot['timing_observation'] not in ('sample-indices-v1', 'sample-indices-v2')
+                or policy.get('time_basis') != 'sample-bounds-v1'
+                or policy['version'] != 'performance-v2-outcomes'):
+            raise ValueError('采样观察协议与动作执行合同不一致')
+        policy['timing_observation'] = shot['timing_observation']
     if any(b.get('temporal_relation') is not None for b in shot.get('action_beats', [])):
         from pipeline.action_timing import action_timing_issues, sequence_events
         if action_timing_issues(shot):
@@ -155,13 +158,23 @@ def measured_performance(evidence: list[dict], policy: dict, timestamps: list[fl
     basis = policy.get('time_basis')
     if basis not in (None, 'sample-bounds-v1'):
         raise ValueError('未知的时间证据基准')
+    observation = policy.get('timing_observation')
+    if observation is not None:
+        if observation not in ('sample-indices-v1', 'sample-indices-v2') or basis != 'sample-bounds-v1':
+            raise ValueError('未知或不兼容的采样观察协议')
+        evidence = [resolve_samples(item, timestamps, observation=observation) for item in evidence]
+    elif any('sampled_timing' in item for item in evidence):
+        raise ValueError('采样观察与当前时间合同不匹配')
     lower, upper, previous_start, previous_effect = [], [], -1., -1.
     last_end_bounds = (0., 0.)
     for item in evidence:
         if observed_timing_shape_issues(item) or active_interval_shape_issues(item):
             raise ValueError('时间证据包含非法数值')
         start, effect, reaction, end = (item[k] for k in OBSERVED_TIMES)
-        if basis == 'sample-bounds-v1':
+        if observation == 'sample-indices-v2':
+            valid_range = (0 <= start <= end <= duration
+                           and 0 <= effect <= end and 0 <= reaction <= end)
+        elif basis == 'sample-bounds-v1':
             valid_range = 0 <= start <= min(effect, reaction) <= max(effect, reaction) <= end <= duration
         else:
             valid_range = 0 <= start <= effect < reaction <= end <= duration
@@ -175,16 +188,26 @@ def measured_performance(evidence: list[dict], policy: dict, timestamps: list[fl
             hi = samples[min(len(samples) - 1, bisect_right(samples, t))]
             return lo, hi
         e0, e1 = bracket(end)
-        previous_end = start
-        for span in item['active_intervals']:
-            a, b = span['start_seconds'], span['end_seconds']
-            if not previous_end <= a < b <= end:
-                raise ValueError('时间证据交互区间乱序、重叠或越出事件')
-            s0, s1 = bracket(a)
-            a0, a1 = bracket(b)
-            lower.append((s1, max(s1, a0)))
-            upper.append((s0, a1))
-            previous_end = b
+        if observation in ('sample-indices-v1', 'sample-indices-v2'):
+            # end_sample 已观察到响应完成：可能在前一帧之后发生，不能再延到后一帧。
+            # 活动范围仍是采样边界估计，保持原有保守上下界；两者不是同一种区间。
+            e1 = end
+        for span in activity_observations(item, sample_based=basis == 'sample-bounds-v1', timestamps=timestamps):
+            s0, s1 = bracket(span.first)
+            a0, a1 = bracket(span.last)
+            # 单点仅界定可能活动的采样邻域；不能证明任何正持续时长。
+            if not span.is_point:
+                lower.append((s1, max(s1, a0)))
+            if observation != 'sample-indices-v2':
+                upper.append((s0, a1))
+        if observation == 'sample-indices-v2':
+            # Possible activity may precede the first causal marker; it is not an observed start.
+            possible = {**item, 'observed_start_seconds': 0.,
+                        'active_intervals': item['possible_active_intervals']}
+            for span in activity_observations(possible, sample_based=True, timestamps=timestamps):
+                s0, _ = bracket(span.first)
+                _, a1 = bracket(span.last)
+                upper.append((s0, min(a1, end)))
         last_end_bounds = max(last_end_bounds[0], e0), max(last_end_bounds[1], e1)
         previous_start, previous_effect = start, effect
     if basis is None and _observed_order_issues(evidence, policy):
@@ -199,9 +222,9 @@ def measured_performance(evidence: list[dict], policy: dict, timestamps: list[fl
         return occupied
     minimum, hold = policy['min_interaction_seconds'], policy['result_hold_seconds']
     low, high = occupancy(lower), occupancy(upper)
-    hold_low, hold_high = retained - last_end_bounds[1], retained - last_end_bounds[0]
-    failed = high < minimum or hold_high < hold
-    passed = low >= minimum and hold_low >= hold
+    hold_low, hold_high = max(0., retained - last_end_bounds[1]), max(0., retained - last_end_bounds[0])
+    failed = high < minimum or hold_high < hold or last_end_bounds[0] > retained
+    passed = low >= minimum and hold_low >= hold and last_end_bounds[1] <= retained
     order = None
     if basis == 'sample-bounds-v1':
         from pipeline.sample_order import sampled_causal_order

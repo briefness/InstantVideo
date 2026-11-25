@@ -118,11 +118,12 @@ def image_bytes(bound: dict) -> bytes:
     return payload.getvalue()
 
 
-def instruction(bound: dict) -> str:
+def instruction(bound: dict, *, static_appearance: bool = False) -> str:
     labels = '; '.join(f"{i}={x['entity']}" for i, x in enumerate(bound['items'], 1))
     missing = ', '.join(bound['unlocated'])
     return ('The SPATIAL GUIDE is only an observed object map in the prior frame: ' + labels
             + '. It defines no new destination, action, trajectory or composition. '
             + (f'Not localized in that observation: {missing}; do not substitute another object. ' if missing else '')
-            + 'Execute the unchanged authored work and current camera plan using the original video for appearance. '
-              'Do not render this diagram or copy its layout into the film.')
+            + ('Use the bound still images for appearance. ' if static_appearance else
+               'Execute the unchanged authored work and current camera plan using the original video for appearance. ')
+            + 'Do not render this diagram or copy its layout into the film.')

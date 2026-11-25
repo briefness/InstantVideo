@@ -141,22 +141,27 @@ class MacOSSayEngine:
         if not aiff_path.endswith(".aiff"):
             aiff_path += ".aiff"
 
-        # 调用 say 导出音频
-        proc = await asyncio.create_subprocess_exec(
-            "say", "-v", self.voice, "-o", aiff_path, text,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        await proc.wait()
-        if proc.returncode != 0:
-            raise RuntimeError(f"say 合成失败: {(await proc.stderr.read()).decode()}")
-
         # 转为 AAC (m4a)，更小且兼容 ffmpeg 混音
         m4a_path = output_path
         if not m4a_path.endswith(".m4a"):
             m4a_path = str(Path(output_path).with_suffix(".m4a"))
 
         try:
+            # 调用 say 导出音频（使用 communicate() 避免 stderr 管道死锁并加超时）
+            proc = await asyncio.create_subprocess_exec(
+                "say", "-v", self.voice, "-o", aiff_path, text,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.communicate()
+                raise RuntimeError("say 合成超时 (120s)")
+            if proc.returncode != 0:
+                raise RuntimeError(f"say 合成失败: {stderr.decode(errors='replace')}")
+
             await _transcode_to_m4a(aiff_path, m4a_path)
         finally:
             Path(aiff_path).unlink(missing_ok=True)
@@ -209,49 +214,107 @@ class VolcanoTTSEngine:
         }
         request = _build_tts_request(text, self.speaker)
         timeout = aiohttp.ClientTimeout(total=120)
-        audio = bytearray()
-        finished = False
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            audio = bytearray()
+            finished = False
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.ws_connect(
+                        config.VOLCANO_TTS_ENDPOINT,
+                        headers=headers,
+                        heartbeat=30,
+                        receive_timeout=60,
+                    ) as websocket:
+                        await websocket.send_bytes(request)
+                        async for message in websocket:
+                            if message.type == aiohttp.WSMsgType.BINARY:
+                                frame = _parse_tts_frame(message.data)
+                                if frame.event == _TTS_RESPONSE:
+                                    audio.extend(frame.payload)
+                                elif frame.event == _SESSION_FINISHED:
+                                    _validate_session_result(frame.payload)
+                                    finished = True
+                                    break
+                            elif message.type == aiohttp.WSMsgType.TEXT:
+                                raise RuntimeError(f"火山 TTS 返回了非预期文本响应: {message.data[:300]}")
+                            elif message.type == aiohttp.WSMsgType.ERROR:
+                                raise RuntimeError(f"火山 TTS WebSocket 错误: {websocket.exception()}")
+                if finished and audio:
+                    return bytes(audio)
+                raise RuntimeError(
+                    "火山 TTS 连接在 SessionFinished 前关闭" if not finished else "火山 TTS 未返回音频数据"
+                )
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                raise RuntimeError(f"火山 TTS 网络连接失败: {exc}") from exc
+        raise RuntimeError(f"火山 TTS 请求失败: {last_exc}")
 
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.ws_connect(
-                config.VOLCANO_TTS_ENDPOINT,
-                headers=headers,
-                heartbeat=30,
-            ) as websocket:
-                await websocket.send_bytes(request)
-                async for message in websocket:
-                    if message.type == aiohttp.WSMsgType.BINARY:
-                        frame = _parse_tts_frame(message.data)
-                        if frame.event == _TTS_RESPONSE:
-                            audio.extend(frame.payload)
-                        elif frame.event == _SESSION_FINISHED:
-                            _validate_session_result(frame.payload)
-                            finished = True
-                            break
-                    elif message.type == aiohttp.WSMsgType.TEXT:
-                        raise RuntimeError(f"火山 TTS 返回了非预期文本响应: {message.data[:300]}")
-                    elif message.type == aiohttp.WSMsgType.ERROR:
-                        raise RuntimeError(f"火山 TTS WebSocket 错误: {websocket.exception()}")
 
-        if not finished:
-            raise RuntimeError("火山 TTS 连接在 SessionFinished 前关闭")
-        if not audio:
-            raise RuntimeError("火山 TTS 未返回音频数据")
-        return bytes(audio)
+# ─── 跨平台 Edge Neural TTS 引擎（借鉴 MoneyPrinterTurbo / rany2/edge-tts）───
+
+class EdgeTTSEngine:
+    """使用 Microsoft Edge 在线神经语音合成（免费、零 Key、跨平台 Linux/Windows/macOS）。"""
+
+    def __init__(self, voice: str = "zh-CN-XiaoxiaoNeural"):
+        self.voice = voice
+        self.voice_name = voice
+
+    async def synthesize(self, text: str, output_path: str) -> float:
+        try:
+            import edge_tts
+        except ImportError as exc:
+            raise RuntimeError(
+                "Edge TTS 未安装，请执行 `pip install edge-tts`，或在 .env 切换 TTS_ENGINE=macos/volcano"
+            ) from exc
+
+        m4a_path = output_path if output_path.endswith(".m4a") else str(Path(output_path).with_suffix(".m4a"))
+        mp3_path = str(Path(m4a_path).with_suffix(".edge.mp3"))
+        try:
+            communicator = edge_tts.Communicate(text, self.voice)
+            await asyncio.wait_for(communicator.save(mp3_path), timeout=120)
+            await _transcode_to_m4a(mp3_path, m4a_path)
+        finally:
+            Path(mp3_path).unlink(missing_ok=True)
+        return _get_audio_duration(m4a_path)
 
 
 # ─── 引擎工厂 ───
 
+def _resolved_tts_engine_name() -> str:
+    import shutil
+    import sys
+
+    engine_name = config.TTS_ENGINE
+    if engine_name == "auto":
+        if sys.platform == "darwin" and shutil.which("say"):
+            return "macos"
+        return "edge"
+    return engine_name
+
+
 def get_tts_engine(storyboard: dict | None = None) -> TTSEngine:
     """根据 .env 中的 TTS_ENGINE 配置返回对应引擎"""
-    engine_name = config.TTS_ENGINE
+    import shutil
+    import sys
+
+    engine_name = _resolved_tts_engine_name()
 
     if engine_name == "macos":
+        if sys.platform != "darwin" or not shutil.which("say"):
+            raise RuntimeError(
+                "当前环境不支持 macOS `say` 命令，请在 .env 设置 TTS_ENGINE=edge 或 volcano"
+            )
         return MacOSSayEngine(voice=config.TTS_VOICE)
+    elif engine_name == "edge":
+        return EdgeTTSEngine(voice=getattr(config, "EDGE_TTS_VOICE", "zh-CN-XiaoxiaoNeural"))
     elif engine_name == "volcano":
         return VolcanoTTSEngine(select_voice_for_storyboard(storyboard or {}))
     else:
-        raise ValueError(f"未知 TTS 引擎: {engine_name}，可选: macos / volcano")
+        raise ValueError(f"未知 TTS 引擎: {engine_name}，可选: auto / edge / macos / volcano")
 
 
 # ─── 批量合成 ───
@@ -259,10 +322,15 @@ def get_tts_engine(storyboard: dict | None = None) -> TTSEngine:
 def _voiceover_profile(engine: TTSEngine | None = None, *, storyboard: dict | None = None) -> dict:
     """只保存实际合成配置，密钥和会话请求 ID 不属于可复用输入。"""
     output = {'codec': 'aac', 'bitrate': '128k', 'sample_rate': 48000, 'channels': 1}
-    if isinstance(engine, MacOSSayEngine) or (engine is None and config.TTS_ENGINE == 'macos'):
+    resolved = _resolved_tts_engine_name()
+    if isinstance(engine, MacOSSayEngine) or (engine is None and resolved == 'macos'):
         return {'engine': 'macos', 'voice': engine.voice if engine is not None else config.TTS_VOICE,
                 'output': output}
-    if isinstance(engine, VolcanoTTSEngine) or (engine is None and config.TTS_ENGINE == 'volcano'):
+    if isinstance(engine, EdgeTTSEngine) or (engine is None and resolved == 'edge'):
+        return {'engine': 'edge',
+                'voice': engine.voice if engine is not None else getattr(config, 'EDGE_TTS_VOICE', 'zh-CN-XiaoxiaoNeural'),
+                'output': output}
+    if isinstance(engine, VolcanoTTSEngine) or (engine is None and resolved == 'volcano'):
         speaker = engine.speaker if engine is not None else select_voice_for_storyboard(storyboard or {}).speaker
         request = json.loads(_build_tts_request('', speaker)[8:])['req_params']
         request.pop('text')

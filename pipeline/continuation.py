@@ -33,7 +33,13 @@ ORIGIN_VERSION = 'observed-entry-v11-observed-origin'
 TEMPORAL_VERSION = 'observed-entry-v12-temporal-evidence'
 SPATIAL_VERSION = 'observed-entry-v13-spatial-guidance'
 LAYOUT_VERSION = 'observed-entry-v14-spatial-observation'
-_SPATIAL_VERSIONS = {SPATIAL_VERSION, LAYOUT_VERSION}
+ENDPOINT_VERSION = 'observed-entry-v15-endpoint-reference'
+MATCH_VERSION = 'observed-entry-v16-motion-match'
+LEGACY_ANIMATIC = 'observed-entry-v17-successor-blocking'
+PATH_ANIMATIC = 'observed-entry-v18-performance-path'
+ANIMATIC_VERSION = 'observed-entry-v19-scene-performance'
+_ANIMATICS = {LEGACY_ANIMATIC, PATH_ANIMATIC, ANIMATIC_VERSION}
+_SPATIAL_VERSIONS = {SPATIAL_VERSION, LAYOUT_VERSION, ENDPOINT_VERSION, MATCH_VERSION, *_ANIMATICS}
 _TEMPORAL_VERSIONS = {TEMPORAL_VERSION, *_SPATIAL_VERSIONS}
 _OPTIONAL_VERSIONS = {LEGACY_OPTIONAL_VIEW_VERSION, OPTIONAL_VIEW_VERSION, ORIGIN_VERSION, *_TEMPORAL_VERSIONS}
 _STATE_KEYS = ('location', 'subject', 'action_phase', 'camera', 'screen_direction',
@@ -45,9 +51,40 @@ class ContinuationUnavailableError(SemanticReviewUnavailableError):
     """Interrupt before another paid take when observed-state planning is unavailable."""
 
 
+def _changed_draft_source(record: dict, frame: Path, tail_hash: str) -> bool:
+    """A draft's visual decisions depend on both the pixels and their permitted use."""
+    source = record.get('input')
+    if not isinstance(source, dict) or not source.get('tail_sha256'):
+        raise ContinuationUnavailableError('续拍记录缺少原始画面依据')
+    if hashlib.sha256(serialized(source).encode()).hexdigest() != record.get('input_fingerprint'):
+        raise ContinuationUnavailableError('续拍记录与保存的输入不匹配')
+    capability = source.get('camera_view', {}).get('execution_capability')
+    changed_pixels = source['tail_sha256'] != tail_hash
+    if capability is None and 'motion_match' not in source:
+        return changed_pixels
+    from pipeline.provider_materials import view_execution_capability
+    current = view_execution_capability(str(frame))
+    if capability and capability.get('source_sha256') and not current.get('source_sha256'):
+        raise ContinuationUnavailableError('已登记的续拍来源缺失')
+    if 'motion_match' in source:
+        from pipeline.motion_matching import digest
+        match = record.get('execution_shot', {}).get('motion_match')
+        if not isinstance(match, dict) or digest(match) != source['motion_match']['digest']:
+            raise ContinuationUnavailableError('动作匹配记录与原始续拍输入不符')
+        # Motion can depend on a signed sample even when the cut has no camera view.
+        if match.get('source_observation_seconds') is not None and not current.get('source_sha256'):
+            raise ContinuationUnavailableError('已登记的动作观察来源缺失')
+        if current.get('source_sha256') and (
+                match['source_sha256'] != current['source_sha256']
+                or match['source_observation_seconds'] != current['timestamp']):
+            return True
+    return changed_pixels or (capability is not None and capability != current)
+
+
 def _validate_plan(value: object, *, result_bound: bool = False, camera_view: dict | None = None,
                    optional_view: bool = False, temporal_manifest: dict | None = None,
-                   spatial_context: dict | None = None, source_sha256: str | None = None) -> dict:
+                   spatial_context: dict | None = None, source_sha256: str | None = None,
+                   motion_count: int = 0, legacy_motion: bool = False, path_only: bool = False) -> dict:
     fields = _FIELDS - {'entry_visible_result'} if result_bound else _FIELDS
     if temporal_manifest:
         fields = fields | {'observed_motion'}
@@ -55,6 +92,11 @@ def _validate_plan(value: object, *, result_bound: bool = False, camera_view: di
         fields = fields | {'view_window'}
     if spatial_context is not None:
         fields = fields | {'spatial_guidance'}
+    if motion_count:
+        from pipeline.successor_previs import validate_keys
+        validate_keys(value.get('motion_keys') if isinstance(value,dict) else None,motion_count,
+                      legacy=legacy_motion,path_only=path_only)
+        fields = fields | {'motion_keys'}
     required = {'compatible', 'reason'} if optional_view else fields
     if not isinstance(value, dict) or not required <= set(value) <= fields:
         raise ContinuationUnavailableError('续拍规划结构无效；未提交下一镜')
@@ -98,9 +140,10 @@ def _request_plan(context: dict, client, *, save_response=None, frame: Path | No
             'optional view or entry suggestion cannot make an otherwise compatible story incompatible. '
             'The original authored actions remain the execution source.')
     if view:
+        from pipeline.fs_utils import sha256_file
         from pipeline.reference_view import view_schema, INSTRUCTION as VIEW_INSTRUCTION
-        from pipeline.semantic_review import _image_content, _sha256_file
-        if frame is None or _sha256_file(frame) != context['tail_sha256']:
+        from pipeline.semantic_review import _image_content
+        if frame is None or sha256_file(frame) != context['tail_sha256']:
             raise ContinuationUnavailableError('实际取景来源已变化；未提交下一镜')
         extra_properties['view_window'] = view_schema(view)
         image_messages = [{'role': 'user', 'content': [_image_content(frame)]}]
@@ -125,6 +168,17 @@ def _request_plan(context: dict, client, *, save_response=None, frame: Path | No
         extra_properties['spatial_guidance'] = guidance_schema(context['spatial_context'])
         view_instruction += ' ' + (LAYOUT_INSTRUCTION if context['spatial_context']['version'] == LAYOUT_MARKER
                                    else SPATIAL_INSTRUCTION)
+    motion_count = len(context.get('performance_beats',[]))
+    if motion_count:
+        from pipeline.successor_previs import keys_schema, INSTRUCTION, PERFORMANCE_INSTRUCTION
+        legacy = context['version'] == LEGACY_ANIMATIC
+        extra_properties['motion_keys'] = keys_schema(motion_count,legacy=legacy,path_only=context['version']==PATH_ANIMATIC)
+        view_instruction += INSTRUCTION if legacy else PERFORMANCE_INSTRUCTION
+        if context['version']==ANIMATIC_VERSION:
+            view_instruction += (' actor_pose and response_pose describe body lean and compression in two signed cells: '
+                '[lean along the actor-to-target axis, bend knees]. Negative reverses the lean or straightens. '
+                'The actor pose peaks at the accent; the target pose peaks at its response time. '
+                'Use the actual performance; a held pose or inanimate participant may have zero change.')
     try:
         response = client.chat.completions.create(
             model=config.LLM_MODEL, temperature=0, max_completion_tokens=2048,
@@ -188,7 +242,9 @@ def _request_plan(context: dict, client, *, save_response=None, frame: Path | No
             raise ValueError('incomplete response')
         return _validate_plan(load_unique_json(choice.message.content), result_bound=result_bound, camera_view=view,
                               optional_view=optional, temporal_manifest=context.get('temporal_evidence'),
-                              spatial_context=context.get('spatial_context'), source_sha256=context['tail_sha256'])
+                              spatial_context=context.get('spatial_context'), source_sha256=context['tail_sha256'],
+                              motion_count=motion_count, legacy_motion=context['version']==LEGACY_ANIMATIC,
+                              path_only=context['version']==PATH_ANIMATIC)
     except ContinuationUnavailableError:
         raise
     except Exception as exc:
@@ -197,7 +253,8 @@ def _request_plan(context: dict, client, *, save_response=None, frame: Path | No
 
 
 def prepare_continuation(shot: dict, previous: dict | None, tail: str | None,
-                         output_dir: Path, *, client=None, allow_create: bool = True) -> dict:
+                         output_dir: Path, *, client=None, allow_create: bool = True,
+                         cast=(), reference_images=()) -> dict:
     from pipeline.completion_intent import admitted_shot_intents, intent_instruction
     from pipeline.temporal_evidence import enabled, sample_clip
     temporal = enabled(shot)
@@ -239,7 +296,11 @@ def prepare_continuation(shot: dict, previous: dict | None, tail: str | None,
     version = ('observed-entry-v5-bound-results' if result_bound else
                'observed-entry-v4-performance' if interaction_entry else VERSION)
     path = Path(output_dir) / 'continuations' / f"shot_{int(shot['shot_id']):03d}.json"
+    # A recorded request is already immutable, even before a task ID exists.
+    allow_create = allow_create and not any(
+        (Path(output_dir) / 'submission_requests').glob(f'{path.stem}_attempt_*.json'))
     cached = None
+    superseded = None
     if path.exists():
         try:
             cached = json.loads(path.read_text(encoding='utf-8'))
@@ -247,6 +308,9 @@ def prepare_continuation(shot: dict, previous: dict | None, tail: str | None,
                 raise ValueError('invalid cache')
         except (OSError, ValueError) as exc:
             raise ContinuationUnavailableError('续拍记录无法读取；停止以保留原任务来源') from exc
+        if allow_create and _changed_draft_source(cached, frame, tail_hash):
+            # Keep the old draft intact until the replacement is fully validated.
+            superseded, cached = cached, None
     # 已提交请求必须按原协议重建；新任务统一处理所有开场类型。
     reviewed = (shot.get('result_admission') == 'reviewed-results-v1'
                 and (cached is None or cached.get('version') in {
@@ -257,9 +321,16 @@ def prepare_continuation(shot: dict, previous: dict | None, tail: str | None,
         version = (cached['version'] if cached else REVIEWED_VERSION
                    if shot.get('generation_direction') == 'authored-staging-v1' else LEGACY_REVIEWED_VERSION)
         if cached is None and shot.get('completion_policy') == 'goal-allocation-v1':
-            version = (LAYOUT_VERSION if temporal and shot.get('spatial_control') == 'observed-layout-v1'
+            version = (ENDPOINT_VERSION if temporal and shot.get('spatial_control') == 'observed-layout-v1'
                        else SPATIAL_VERSION if temporal and shot.get('spatial_control') else TEMPORAL_VERSION if temporal else ORIGIN_VERSION if shot.get('generation_execution') == 'scene-instructions-v2'
                        else OPTIONAL_VIEW_VERSION)
+            previs_mode = getattr(config, 'CONTINUATION_PREVIS_MODE', 'auto')
+            use_animatic = (
+                previs_mode == 'animatic'
+                or (previs_mode == 'auto' and 'fast' in config.SEEDANCE_MODEL.lower())
+            )
+            if version == ENDPOINT_VERSION and use_animatic:
+                version = ANIMATIC_VERSION
         if cached is None or version in {VIEW_VERSION} | _OPTIONAL_VERSIONS:
             from pipeline.reference_view import camera_view_context
             try:
@@ -278,9 +349,31 @@ def prepare_continuation(shot: dict, previous: dict | None, tail: str | None,
                'observed_state': state, 'planned_shot': planned, 'entry_editable': entry_editable}
     if history:
         context['temporal_evidence'] = history['manifest']
+    match = None
+    if version in {MATCH_VERSION, *_ANIMATICS}:
+        from pipeline.motion_matching import digest, match_instruction, match_edit
+        try:
+            evidence = history['manifest']['sources'][0]
+            if cached is not None and not isinstance(cached['execution_shot']['motion_match'], dict):
+                raise ValueError('已提交的续拍记录缺少动作匹配数据')
+            match = match_edit(source, evidence, previous, shot, frame,
+                               cached=cached['execution_shot']['motion_match'] if cached is not None else None)
+            context['motion_match'] = {'digest': digest(match), 'entry': match_instruction(match)}
+            if version in _ANIMATICS:
+                context['performance_beats'] = [b['action'] for b in beats]
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            raise ContinuationUnavailableError(f'无法绑定剪辑点的动作匹配证据：{exc}') from exc
     if version in _SPATIAL_VERSIONS:
         from pipeline.spatial_guidance import guidance_context
         context['spatial_context'] = guidance_context(shot)
+        if version in _ANIMATICS and context['spatial_context']['available']:
+            # The destination of an event and the performers to locate can differ.
+            # Ask once, then project the observations separately for each consumer.
+            spatial = context['spatial_context']
+            participants = {b.get(k) for b in beats for k in ('actor', 'target')} - {None, ''}
+            located_ids = sorted(set(spatial['entities']) | participants)
+            if len(located_ids) <= 8:
+                context['spatial_context'] = {**spatial, 'entities': located_ids}
     if reviewed:
         context['entry_result_bound'] = result_bound
     if view:
@@ -385,7 +478,9 @@ def prepare_continuation(shot: dict, previous: dict | None, tail: str | None,
             plan = _validate_plan(cached.get('plan'), result_bound=result_bound, camera_view=view,
                                   optional_view=version in _OPTIONAL_VERSIONS,
                                   temporal_manifest=context.get('temporal_evidence'),
-                                  spatial_context=context.get('spatial_context'), source_sha256=tail_hash)
+                                  spatial_context=context.get('spatial_context'), source_sha256=tail_hash,
+                                  motion_count=len(context.get('performance_beats',[])),
+                                  legacy_motion=version==LEGACY_ANIMATIC,path_only=version==PATH_ANIMATIC)
         except (OSError, ValueError, TypeError, AttributeError) as exc:
             raise ContinuationUnavailableError('续拍记录与当前输入不匹配；停止以保留原任务来源') from exc
     elif not allow_create:
@@ -420,11 +515,31 @@ def prepare_continuation(shot: dict, previous: dict | None, tail: str | None,
         result['observed_origin'] = {'version': ORIGIN_BINDING_VERSION, 'source_sha256': tail_hash,
                                      'state': copy.deepcopy(state)}
         origin(result)
+        if version in {ENDPOINT_VERSION, MATCH_VERSION, *_ANIMATICS}:
+            result['endpoint_reference_policy'] = 'official-endpoint-v1'
+        if match is not None:
+            result['motion_match'] = match
         if history:
             result['motion_handoff'] = {**plan['observed_motion'], 'evidence': history['manifest']}
         if version in _SPATIAL_VERSIONS:
             from pipeline.spatial_guidance import bind_guidance
-            result['spatial_guidance'] = bind_guidance(plan['spatial_guidance'], context['spatial_context'], tail_hash)
+            layout = bind_guidance(plan['spatial_guidance'], context['spatial_context'], tail_hash)
+            if version in _ANIMATICS:
+                result['blocking_origins'] = layout
+                task_context = guidance_context(shot)
+                task_regions = {key:plan['spatial_guidance'][key] for key in task_context['entities']}
+                layout = bind_guidance(task_regions, task_context, tail_hash)
+            result['spatial_guidance'] = layout
+        if version in _ANIMATICS:
+            from pipeline.successor_previs import prepare_control, configured_host
+            saved = cached['execution_shot'].get('successor_previs') if cached else None
+            control = prepare_control(result,plan['motion_keys'],output_dir,cast=cast,reference_images=reference_images,
+                                      scene_frame=frame if version==ANIMATIC_VERSION else None,
+                                      hosting=configured_host() if cached is None else None, cached=saved)
+            if cached is not None and control != saved:
+                raise ContinuationUnavailableError('动态预演与已冻结的续拍记录不符')
+            if control:
+                result['successor_previs'] = control
     elif entry_editable:
         if intents or (interaction_entry and version in {REVIEWED_VERSION, VIEW_VERSION} | _OPTIONAL_VERSIONS):
             # 动作由创作与审查拥有，续拍只拥有接入路径，不能把具体作用覆盖成泛泛的移动。
@@ -438,7 +553,12 @@ def prepare_continuation(shot: dict, previous: dict | None, tail: str | None,
             result['primary_action'] = 'Continue from the observed incoming state through the ordered action beats to the unchanged contracted endpoint.'
     if isinstance(result.get('narrative_beat'), dict):
         result['narrative_beat']['state_before'] = '; '.join(state.values())
-    if not path.exists():
+    if superseded is not None:
+        archive = path.parent / 'superseded' / path.stem
+        archive.mkdir(parents=True, exist_ok=True)
+        revision = hashlib.sha256(serialized(superseded).encode()).hexdigest()
+        RunWorkspace._atomic_write_json(archive / f'{revision}.json', superseded)
+    if cached is None:
         path.parent.mkdir(parents=True, exist_ok=True)
         RunWorkspace._atomic_write_json(path, {'version': version, 'input_fingerprint': key,
             'input': context, 'plan': plan, 'execution_shot': result,

@@ -133,6 +133,13 @@ def generate_event_storyboard(client, request: str, plan: dict, *, aspect_ratio:
         goal_context = {'completion_goals': goals} if goals else {}
         identity_type = SceneStoryIdentity if scene_units else StoryIdentity
         identity_schema = identity_type.model_json_schema()
+        team = plan.get('performance_team')
+        character_schema = identity_schema['$defs']['CharacterSpec']
+        if team:
+            from pipeline.film_crew import QUALITIES
+            character_schema['properties']['screen_quality'] = {'type':'string','enum':list(QUALITIES)}
+        else:
+            character_schema['properties'].pop('screen_quality')
         flexible_time = scene_units and plan['director_intent'].get('duration_mode') in ('exact', 'approximate')
         time_context = {}
         if flexible_time:
@@ -172,6 +179,8 @@ def generate_event_storyboard(client, request: str, plan: dict, *, aspect_ratio:
         identity = author_call(
             'identity', '你是电影故事设计师。只确定全片故事、角色与视觉身份，不写分镜。只输出符合下列schema的JSON。'
             '角色name使用稳定英文ID，description写清外观、服装与场景实际需要的随身物品；结局取自用户要求。\n'
+            + ('动作组为每个角色选定全片沿用的银幕动感 screen_quality：even 均衡，sustained 绵延，'
+               'suspended 悬停后释放，punctuated 重音鲜明。按人物和风格选择，在角色设定中交代其可辨认的运动方式。\n' if team else '')
             + ('story_arc.resolution已由用户原文固定；只设计满足该结果的目标、冲突与转折，实现方式留给分镜，不替换结果。\n' if ending else '')
             + ('按故事各段的内容负荷输出shot_durations；段数固定、各段时长可不同，总和在duration_budget内。优先贴近目标，不为凑秒数重复动作。当前slots的时长是初始预算，选定后程序重建并冻结，之后不再拉伸或截短。\n' if flexible_time else '')
             + ('scene_entities登记全片动作涉及的道具与环境对象，使用唯一、明确、跨镜稳定的ID；不重复角色，没有则空列表。\n'
@@ -189,7 +198,7 @@ def generate_event_storyboard(client, request: str, plan: dict, *, aspect_ratio:
             plan = build_production_plan(plan['content_focus'], plan['target_duration'],
                 intent=plan['director_intent'], contract_version=plan['version'],
                 duration_allocation=identity_model.shot_durations,
-                duration_limits=plan.get('duration_limits'))
+                duration_limits=plan.get('duration_limits'),performance_team=team)
             execution_contract = planning_execution_contract(resolution, aspect_ratio, plan)
         if ending and identity_model.story_arc.resolution != ending:
             raise ValueError('故事设定改写了用户结局；未请求后续分镜，不自动修稿')
@@ -201,6 +210,8 @@ def generate_event_storyboard(client, request: str, plan: dict, *, aspect_ratio:
                                  or any(not s.description.strip() for s in locations)):
             raise ValueError('自由编舞的故事设定必须登记唯一、非空的物理地点 locations')
         frozen = identity_model.model_dump(exclude={'scene_entities', 'locations', 'shot_durations'})
+        if not team and any(c.get('screen_quality') for c in frozen['characters']):
+            raise ValueError('故事设定包含未分配的动作组输出')
         names = [c['name'] for c in frozen['characters']]
         if scene_units and not names and not catalog:
             raise ValueError('故事必须登记人物或场景主体，不能编写无归属的表演')

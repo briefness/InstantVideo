@@ -5,7 +5,7 @@ from dataclasses import dataclass, fields
 WARNING_POLICY = 'reviewed_with_warnings'
 QUALITY_FIELDS = {
     'blocking_valid': '人物站位或表演调度未完全达到设计',
-    'composition_change_valid': '镜头构图变化未完全达到设计',
+    'composition_change_valid': '画面证据未能确认达到设计的构图变化',
     'screen_direction_valid': '镜头间屏幕方向或空间轴存在偏差',
     'creative_brief_valid': '风格或表演节奏未完全达到创作要求',
 }
@@ -15,6 +15,22 @@ QUALITY_FIELDS = {
 class ReviewDecision:
     allowed: bool
     warnings: tuple[str, ...] = ()
+
+
+def advisory_observations(catalog: dict, mode: str) -> frozenset[str]:
+    """只有与冻结叙事目标独立的导演调度检查可在正常模式保留为警告。"""
+    if mode != 'normal' or not catalog or catalog.get('intent_policy') != 'goal-allocation-v1':
+        return frozenset()
+    criteria = catalog['criteria']
+    # 用户指定的表现方法仍由其独立的来源目标在本镜、切点或整片验收。
+    # 缺少独立目标的历史合同保持原判定。
+    if not any(c.get('kind') == 'completion'
+               and (c.get('source') or {}).get('reference', '').startswith('/intent/completion_goals/')
+               for c in criteria.values()):
+        return frozenset()
+    return frozenset(k for k, c in criteria.items()
+                     if k == 'boundary/camera_change' and c.get('domain') == 'camera'
+                     and c.get('kind') == 'state' and c.get('beat_id') == 0)
 
 
 def timing_is_quality_only(assessment: dict) -> bool:
