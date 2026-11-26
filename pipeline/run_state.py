@@ -231,7 +231,12 @@ class RunWorkspace:
 
             _apply_coverage_defaults(validated["shots"])
             validated = validate_storyboard(validated)
-            self._atomic_write_json(self.path / STORYBOARD_FILENAME, validated)
+            previous_path = self.path / STORYBOARD_FILENAME
+            previous_text = previous_path.read_text(encoding="utf-8") if previous_path.is_file() else None
+            new_text = json.dumps(validated, ensure_ascii=False, indent=2)
+            self._atomic_write_json(previous_path, validated)
+            if previous_text != new_text:
+                self._archive_stale_planning_artifacts()
             existing_shots = self.manifest.shots
             self.manifest.shots = {
                 str(shot["shot_id"]): existing_shots.get(
@@ -242,6 +247,31 @@ class RunWorkspace:
             self.manifest.paid_take_budget.estimated_takes = len(validated["shots"])
             self._save_manifest()
             return validated
+
+    def _archive_stale_planning_artifacts(self) -> None:
+        """草稿变更后将旧指纹绑定的规划审稿/预检产物归档，保留审计记录并允许授权前重验。"""
+        stale_names = [
+            "result_admission.json",
+            "generation_preview.json",
+            "scene_binding_review.json",
+            "scene_binding_response.json",
+            "execution_storyboard.json",
+        ]
+        candidates = [self.path / name for name in stale_names if (self.path / name).is_file()]
+        candidates.extend(
+            p for p in self.path.glob("planning_semantic_*.json")
+            if p.is_file()
+        )
+        if not candidates:
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        archive_dir = self.path / "draft_revisions" / stamp
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        for src in candidates:
+            try:
+                src.replace(archive_dir / src.name)
+            except OSError:
+                pass
 
     @property
     def options(self) -> RunOptions:

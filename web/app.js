@@ -84,6 +84,9 @@ const elements = Object.fromEntries(
     "preset-options", "ratio-options", "resolution-options", "style-select", "music-select",
     "pregen-anchors-input", "parallel-waves-input", "plan-only-input",
     "platform-options", "form-error", "submit-run", "toast",
+    "action-dialog", "action-dialog-form", "action-dialog-title", "action-dialog-message",
+    "action-dialog-input-wrap", "action-dialog-input-label", "action-dialog-input",
+    "action-dialog-error", "action-dialog-close", "action-dialog-cancel", "action-dialog-confirm",
   ].map((id) => [id, document.getElementById(id)]),
 );
 
@@ -153,6 +156,84 @@ function formatTime(value) {
     minute: "2-digit",
     hour12: false,
   }).format(date);
+}
+
+function openActionDialog({
+  title,
+  message,
+  confirmLabel = "确认",
+  danger = false,
+  inputLabel = null,
+  defaultValue = "",
+  validate = null,
+}) {
+  const dialog = elements["action-dialog"];
+  const form = elements["action-dialog-form"];
+  const inputWrap = elements["action-dialog-input-wrap"];
+  const input = elements["action-dialog-input"];
+  const errorEl = elements["action-dialog-error"];
+  const confirmBtn = elements["action-dialog-confirm"];
+
+  elements["action-dialog-title"].textContent = title;
+  elements["action-dialog-message"].textContent = message;
+  confirmBtn.textContent = confirmLabel;
+  confirmBtn.className = danger ? "danger-button" : "primary-button";
+  errorEl.hidden = true;
+  errorEl.textContent = "";
+
+  const wantsInput = Boolean(inputLabel);
+  inputWrap.hidden = !wantsInput;
+  if (wantsInput) {
+    elements["action-dialog-input-label"].textContent = inputLabel;
+    input.value = String(defaultValue ?? "");
+    input.required = true;
+  } else {
+    input.required = false;
+    input.value = "";
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (confirmed, value = null) => {
+      if (settled) return;
+      settled = true;
+      form.removeEventListener("submit", onSubmit);
+      elements["action-dialog-cancel"].removeEventListener("click", onCancel);
+      elements["action-dialog-close"].removeEventListener("click", onCancel);
+      dialog.removeEventListener("cancel", onCancel);
+      dialog.removeEventListener("click", onBackdrop);
+      if (dialog.open) dialog.close();
+      resolve({ confirmed, value });
+    };
+    const onCancel = (ev) => {
+      if (ev) ev.preventDefault();
+      finish(false, null);
+    };
+    const onBackdrop = (ev) => {
+      if (ev.target === dialog) finish(false, null);
+    };
+    const onSubmit = (ev) => {
+      ev.preventDefault();
+      const raw = wantsInput ? input.value.trim() : null;
+      if (wantsInput && validate) {
+        const err = validate(raw);
+        if (err) {
+          errorEl.textContent = err;
+          errorEl.hidden = false;
+          input.focus();
+          return;
+        }
+      }
+      finish(true, raw);
+    };
+    form.addEventListener("submit", onSubmit);
+    elements["action-dialog-cancel"].addEventListener("click", onCancel);
+    elements["action-dialog-close"].addEventListener("click", onCancel);
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("click", onBackdrop);
+    dialog.showModal();
+    window.setTimeout(() => (wantsInput ? input.focus() : confirmBtn.focus()), 0);
+  });
 }
 
 function showToast(message) {
@@ -354,10 +435,17 @@ function renderShots(shots) {
     const statusSummary = shot.status === "success" && shot.semantic_accepted !== true
       ? `${shot.review_warnings?.length ? "已生成·有审查警告" : "已生成·内容待验收"} · 技术 ${shot.technical_quality_score || 0} 分`
       : `${statusLabels[shot.status] || shot.status} · ${shot.quality_score || 0} 分`;
+    const latestRejection = (shot.rejection_evidence || []).slice(-1)[0];
+    const rejectionReason = latestRejection?.reason || latestRejection?.summary || "";
+    const detailText = shot.errors?.length
+      ? `${statusSummary} · ${shot.errors[shot.errors.length - 1]}`
+      : rejectionReason && shot.status !== "success"
+        ? `${statusSummary} · ${rejectionReason}`
+        : statusSummary;
     copy.append(
       meta,
       createElement("strong", "", shot.scene_description || shot.primary_action || "等待分镜内容"),
-      createElement("span", "", shot.errors?.length ? `${statusSummary} · ${shot.errors[shot.errors.length - 1]}` : statusSummary),
+      createElement("span", shot.status === "failed" ? "shot-rejection-note" : "", detailText),
     );
     button.append(thumb, copy);
     if (shot.video_url || shot.anchor_url) button.addEventListener("click", () => selectShot(shot));
@@ -367,11 +455,25 @@ function renderShots(shots) {
       const sid = String(shot.shot_id);
       const draft = state.draftEdits[sid] || {};
       const editor = createElement("div", "shot-draft-editor");
-      const fields = [
-        ["scene_description", "画面描述", shot.scene_description || "", 2],
-        ["prompt_en", "英文生成 Prompt", shot.prompt_en || "", 2],
-        ["subtitle_text", "旁白 / 字幕（选填）", shot.subtitle_text || "", 1],
-      ];
+      if (shot.has_action_contract) {
+        editor.append(
+          createElement(
+            "span",
+            "shot-contract-badge",
+            "结构化动作合约镜头 · 仅编辑以下可生效字段",
+          ),
+        );
+      }
+      const fields = shot.has_action_contract
+        ? [
+            ["visual_description", "视觉与光影补充（生效于视频生成）", shot.visual_description || "", 2],
+            ["subtitle_text", "旁白 / 字幕（选填）", shot.subtitle_text || "", 1],
+          ]
+        : [
+            ["scene_description", "画面描述", shot.scene_description || "", 2],
+            ["prompt_en", "英文生成 Prompt", shot.prompt_en || "", 2],
+            ["subtitle_text", "旁白 / 字幕（选填）", shot.subtitle_text || "", 1],
+          ];
       for (const [key, labelText, initialValue, rows] of fields) {
         const fieldWrap = createElement("label", "shot-draft-field");
         fieldWrap.append(createElement("span", "", labelText));
@@ -389,6 +491,27 @@ function renderShots(shots) {
     }
 
     const actionsRow = createElement("div", "shot-actions-row");
+    if (shot.previs_url) {
+      const isCurrentPrevis = state.selectedShotId === shot.shot_id && state.selectedTakeUrl === shot.previs_url;
+      const previsBtn = createElement(
+        "button",
+        `shot-take-pill${isCurrentPrevis ? " is-active" : ""}`,
+        "预演",
+      );
+      previsBtn.type = "button";
+      previsBtn.title = `预览第 ${shot.shot_id} 镜续拍动态预演`;
+      previsBtn.addEventListener("click", () => {
+        state.selectedShotId = shot.shot_id;
+        state.selectedTakeUrl = shot.previs_url;
+        setVideo(
+          shot.previs_url,
+          `镜头 ${String(shot.shot_id).padStart(2, "0")} · 续拍预演`,
+          shot.poster_url || shot.anchor_url || "",
+        );
+        renderShots(state.currentRun.shots);
+      });
+      actionsRow.append(previsBtn);
+    }
     const playableTakes = (shot.take_history || []).filter((t) => t.video_url);
     if (playableTakes.length > 1) {
       playableTakes.forEach((take, idx) => {
@@ -727,15 +850,28 @@ async function init() {
     showToast(error.message);
   }
 
+  let pollTick = 0;
   window.setInterval(() => {
     if (document.hidden) return;
-    if (state.currentRunId) loadRun(state.currentRunId).catch(() => {});
-    requestJSON("/api/runs")
-      .then((payload) => {
-        state.runs = payload.runs;
-        renderRunList();
-      })
-      .catch(() => {});
+    pollTick += 1;
+    const sseOpen = Boolean(
+      state.eventSource
+      && state.eventSource.readyState === window.EventSource.OPEN
+      && state.streamedRunId === state.currentRunId,
+    );
+    const hasActiveRun = Boolean(state.currentRun?.active || state.runs.some((r) => r.active));
+    // SSE 已实时推送当前任务时不再每 3 秒重复拉取详情接口
+    if (state.currentRunId && !sseOpen && (hasActiveRun || pollTick % 3 === 0)) {
+      loadRun(state.currentRunId).catch(() => {});
+    }
+    if ((hasActiveRun && !sseOpen) || pollTick % 3 === 0) {
+      requestJSON("/api/runs")
+        .then((payload) => {
+          state.runs = payload.runs;
+          renderRunList();
+        })
+        .catch(() => {});
+    }
   }, 3000);
 }
 
@@ -752,9 +888,13 @@ async function runCleanup() {
       return;
     }
     const mb = (preview.reclaimed_bytes / (1024 * 1024)).toFixed(1);
-    if (!window.confirm(`将清理 ${count} 个旧的未完成/失败工作区（预计释放 ${mb} MB，运行中任务自动跳过）。确认执行？`)) {
-      return;
-    }
+    const { confirmed } = await openActionDialog({
+      title: "清理旧失败工作区",
+      message: `将清理 ${count} 个旧的未完成/失败工作区，预计释放 ${mb} MB。\n运行中的任务会被自动跳过，已完成任务不会受影响。`,
+      confirmLabel: "确认清理",
+      danger: true,
+    });
+    if (!confirmed) return;
     const applied = await requestJSON("/api/maintenance/cleanup", {
       method: "POST",
       body: JSON.stringify({ keep_latest: 20, older_than_days: 0, failed_only: true, dry_run: false }),
@@ -770,7 +910,13 @@ async function runCleanup() {
 
 async function cancelCurrentRun() {
   if (!state.currentRunId) return;
-  if (!window.confirm("确认立即停止当前正在运行的任务？（已完成的镜头成果会被保留）")) return;
+  const { confirmed } = await openActionDialog({
+    title: "停止当前任务",
+    message: "确认立即停止当前正在运行的任务？\n已完成的镜头成果与账本记录会被保留，稍后可继续恢复。",
+    confirmLabel: "确认停止",
+    danger: true,
+  });
+  if (!confirmed) return;
   elements["cancel-button"].disabled = true;
   try {
     const updated = await requestJSON(
@@ -787,14 +933,14 @@ async function cancelCurrentRun() {
 }
 
 async function saveStoryboardDraft() {
-  if (!state.currentRunId || !state.currentRun) return;
+  if (!state.currentRunId || !state.currentRun) return false;
   const patches = Object.entries(state.draftEdits).map(([shotId, fields]) => ({
     shot_id: Number(shotId),
     ...fields,
   }));
   if (!patches.length) {
     showToast("当前分镜草稿没有未保存的修改");
-    return;
+    return true;
   }
   elements["save-storyboard-button"].disabled = true;
   try {
@@ -805,8 +951,10 @@ async function saveStoryboardDraft() {
     state.draftEdits = {};
     renderRun(updated);
     showToast("分镜草稿修改已保存");
+    return true;
   } catch (error) {
-    showToast(error.message);
+    showToast(`保存分镜失败：${error.message}`);
+    return false;
   } finally {
     elements["save-storyboard-button"].disabled = false;
   }
@@ -815,19 +963,27 @@ async function saveStoryboardDraft() {
 async function authorizeCurrentRun() {
   if (!state.currentRunId || !state.currentRun) return;
   if (Object.keys(state.draftEdits).length > 0) {
-    await saveStoryboardDraft();
+    const saved = await saveStoryboardDraft();
+    if (!saved) return;
   }
-  const defaultBudget = Math.max(1, state.currentRun.shots?.length || 1);
-  const entered = window.prompt(
-    `确认授权并启动付费视频生成。请输入本次允许的最大付费 Take 上限：`,
-    String(defaultBudget),
-  );
-  if (entered === null) return;
-  const parsed = Number.parseInt(entered.trim(), 10);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    showToast("付费 Take 上限必须为正整数");
-    return;
-  }
+  const shotCount = state.currentRun.shots?.length || 1;
+  const defaultBudget = Math.max(1, shotCount);
+  const { confirmed, value } = await openActionDialog({
+    title: "授权并启动视频生成",
+    message: `共 ${shotCount} 个镜头，确认授权后将按当前冻结分镜调用付费视频服务。`,
+    confirmLabel: "确认授权并生成",
+    inputLabel: "本次允许的最大付费 Take 上限",
+    defaultValue: String(defaultBudget),
+    validate: (raw) => {
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isInteger(parsed) || parsed <= 0 || String(parsed) !== raw) {
+        return "付费 Take 上限必须为正整数";
+      }
+      return null;
+    },
+  });
+  if (!confirmed || value === null) return;
+  const parsed = Number.parseInt(value, 10);
   elements["authorize-button"].disabled = true;
   try {
     const updated = await requestJSON(

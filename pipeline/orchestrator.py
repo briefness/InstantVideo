@@ -290,6 +290,11 @@ class VideoPipeline:
                           for issue in profile['preflight_issues']]
                 if issues:
                     raise ValueError('规划请求投影未通过现有提交预检：' + '；'.join(issues))
+            use_anchors = config.ANCHOR_PREGEN_ENABLED if self.pregen_anchors is None else bool(self.pregen_anchors)
+            if use_anchors:
+                from pipeline.keyframe_anchor import prepare_keyframe_anchors
+                console.print("\n[bold cyan]🖼️ Stage 1.5: 预生成角色与关键帧锚图（供授权前预览）...[/bold cyan]")
+                await prepare_keyframe_anchors(self.workspace, storyboard)
             self.run_workspace.checkpoint('planning_ready', RunStatus.interrupted)
             return str(self.workspace / 'storyboard.json')
         await asyncio.to_thread(self._prepare_execution_inputs, storyboard)

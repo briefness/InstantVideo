@@ -1,64 +1,19 @@
 """Export a Seedance run workspace timeline as FCPXML 1.9 (for FCP / DaVinci / Premiere)."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+from tools.nle_timeline import resolve_workspace_timeline
+
+
+def _frames(seconds: float, fps: int) -> int:
+    return max(1, int(round(seconds * fps)))
+
 
 def build_fcpxml(workspace: Path, *, fps: int = 24) -> str:
-    """Build an FCPXML 1.9 string from a run workspace's manifest and storyboard."""
-    workspace = Path(workspace).resolve()
-    manifest_path = workspace / "run_manifest.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"run_manifest.json not found in {workspace}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    storyboard_path = workspace / "storyboard.json"
-    storyboard = (
-        json.loads(storyboard_path.read_text(encoding="utf-8"))
-        if storyboard_path.is_file()
-        else {}
-    )
-    run_id = str(manifest.get("run_id") or workspace.name)
-    title = str(storyboard.get("title") or run_id)
-    shots_state = manifest.get("shots") if isinstance(manifest.get("shots"), dict) else {}
-    sb_shots = {
-        str(s.get("shot_id")): s
-        for s in (storyboard.get("shots") or [])
-        if isinstance(s, dict) and s.get("shot_id") is not None
-    }
-
-    clips: list[tuple[str, Path, float]] = []
-    for shot_id in sorted(
-        shots_state,
-        key=lambda v: (0, int(v)) if str(v).isdigit() else (1, str(v)),
-    ):
-        state = shots_state.get(shot_id)
-        if not isinstance(state, dict) or state.get("status") != "success":
-            continue
-        raw_local = state.get("local_path")
-        if not raw_local:
-            continue
-        clip_path = Path(raw_local)
-        if not clip_path.is_absolute():
-            clip_path = (workspace / clip_path).resolve()
-        if not clip_path.is_file():
-            continue
-        detail = sb_shots.get(str(shot_id), {})
-        duration = float(detail.get("duration") or 5.0)
-        label = f"Shot {int(shot_id):02d}" if str(shot_id).isdigit() else f"Shot {shot_id}"
-        clips.append((label, clip_path, max(0.5, duration)))
-
-    if not clips and manifest.get("final_path"):
-        final_p = Path(manifest["final_path"])
-        if not final_p.is_absolute():
-            final_p = (workspace / final_p).resolve()
-        if final_p.is_file():
-            total_dur = float(storyboard.get("total_duration") or 10.0)
-            clips.append((title, final_p, max(0.5, total_dur)))
-
-    if not clips:
-        raise ValueError("该任务暂无可导出的本地视频镜头")
+    """Build an FCPXML 1.9 string matching the workspace's actual resolution, transitions, and audio."""
+    timeline = resolve_workspace_timeline(workspace, fps=fps)
 
     fcpxml = ET.Element("fcpxml", version="1.9")
     resources = ET.SubElement(fcpxml, "resources")
@@ -66,35 +21,54 @@ def build_fcpxml(workspace: Path, *, fps: int = 24) -> str:
         resources,
         "format",
         id="r1",
-        name=f"FFVideoFormat480p{fps}",
+        name=f"FFVideoFormat{timeline.resolution}{fps}",
         frameDuration=f"1/{fps}s",
-        width="864",
-        height="496",
+        width=str(timeline.width),
+        height=str(timeline.height),
     )
 
-    total_frames = 0
-    asset_entries: list[tuple[str, str, int]] = []
-    for idx, (label, clip_path, duration) in enumerate(clips, start=2):
-        asset_id = f"r{idx}"
-        frames = max(1, int(round(duration * fps)))
+    next_id = 2
+    video_assets: list[tuple[str, object]] = []
+    for clip in timeline.clips:
+        asset_id = f"r{next_id}"
+        next_id += 1
+        dur_frames = _frames(clip.duration_seconds, fps)
         ET.SubElement(
             resources,
             "asset",
             id=asset_id,
-            name=label,
-            src=clip_path.as_uri(),
+            name=clip.label,
+            src=clip.path.as_uri(),
             start="0s",
-            duration=f"{frames}/{fps}s",
+            duration=f"{dur_frames}/{fps}s",
             hasVideo="1",
             hasAudio="1",
             format="r1",
         )
-        asset_entries.append((asset_id, label, frames))
-        total_frames += frames
+        video_assets.append((asset_id, clip))
 
+    audio_assets: list[tuple[str, object]] = []
+    for aclip in timeline.audio_clips:
+        asset_id = f"r{next_id}"
+        next_id += 1
+        dur_frames = _frames(aclip.duration_seconds, fps)
+        ET.SubElement(
+            resources,
+            "asset",
+            id=asset_id,
+            name=aclip.label,
+            src=aclip.path.as_uri(),
+            start="0s",
+            duration=f"{dur_frames}/{fps}s",
+            hasVideo="0",
+            hasAudio="1",
+        )
+        audio_assets.append((asset_id, aclip))
+
+    total_frames = _frames(timeline.total_duration, fps)
     library = ET.SubElement(fcpxml, "library")
-    event = ET.SubElement(library, "event", name=title)
-    project = ET.SubElement(event, "project", name=title)
+    event = ET.SubElement(library, "event", name=timeline.title)
+    project = ET.SubElement(event, "project", name=timeline.title)
     sequence = ET.SubElement(
         project,
         "sequence",
@@ -104,19 +78,50 @@ def build_fcpxml(workspace: Path, *, fps: int = 24) -> str:
         tcFormat="NDF",
     )
     spine = ET.SubElement(sequence, "spine")
-    offset_frames = 0
-    for asset_id, label, frames in asset_entries:
-        ET.SubElement(
+    first_clip_el: ET.Element | None = None
+    for idx, (asset_id, clip) in enumerate(video_assets):
+        offset_frames = max(0, int(round(clip.start_seconds * fps)))
+        dur_frames = _frames(clip.duration_seconds, fps)
+        clip_el = ET.SubElement(
             spine,
             "asset-clip",
-            name=label,
+            name=clip.label,
             ref=asset_id,
             offset=f"{offset_frames}/{fps}s",
-            duration=f"{frames}/{fps}s",
+            duration=f"{dur_frames}/{fps}s",
             start="0s",
             format="r1",
         )
-        offset_frames += frames
+        if first_clip_el is None:
+            first_clip_el = clip_el
+        if clip.transition_after and idx < len(video_assets) - 1:
+            t_name, t_dur = clip.transition_after
+            t_frames = _frames(t_dur, fps)
+            t_offset = max(0, int(round((clip.start_seconds + clip.duration_seconds - t_dur) * fps)))
+            ET.SubElement(
+                spine,
+                "transition",
+                name=t_name,
+                offset=f"{t_offset}/{fps}s",
+                duration=f"{t_frames}/{fps}s",
+            )
+
+    if first_clip_el is not None and audio_assets:
+        for asset_id, aclip in audio_assets:
+            lane = "-1" if aclip.role == "voiceover" else "-2"
+            offset_frames = max(0, int(round(aclip.start_seconds * fps)))
+            dur_frames = _frames(aclip.duration_seconds, fps)
+            ET.SubElement(
+                first_clip_el,
+                "asset-clip",
+                name=aclip.label,
+                ref=asset_id,
+                lane=lane,
+                offset=f"{offset_frames}/{fps}s",
+                duration=f"{dur_frames}/{fps}s",
+                start="0s",
+                role="dialogue" if aclip.role == "voiceover" else "music",
+            )
 
     ET.indent(fcpxml, space="  ")
     return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' + ET.tostring(

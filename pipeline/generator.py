@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 from dataclasses import dataclass, field
 from collections.abc import Callable, Mapping
@@ -174,6 +175,7 @@ class VideoGenerator:
         (self.output_dir / "character_refs").mkdir(exist_ok=True)
         self.character_refs: dict[str, str] = {}  # name → 本地图片路径
         self.character_ref_hashes: dict[str, str] = {}  # sha256 → character name
+        self._state_lock = threading.Lock()
         self.on_progress = on_progress
         self.reserve_paid_take = reserve_paid_take
         self.submission_probe = submission_probe
@@ -317,74 +319,113 @@ class VideoGenerator:
             if len(wave) > 1:
                 shot_list = ", ".join(f"Shot {n.shot_id}" for n in wave)
                 print(f"\n  ⚡ Wave {wave_idx}: 并行执行 {len(wave)} 个无依赖镜头 ({shot_list})")
-                outcomes = await asyncio.gather(*(_run_node(node) for node in wave))
+                raw_outcomes = await asyncio.gather(
+                    *(_run_node(node) for node in wave),
+                    return_exceptions=True,
+                )
             else:
-                outcomes = [await _run_node(wave[0])]
+                raw_outcomes = [await _run_node(wave[0])]
 
-            pending_result: ShotResult | None = None
-            failed_shot: tuple[int, ShotResult] | None = None
-            for idx, incoming_last_frame, incoming_prev_shot, result in outcomes:
-                shot = shots[idx]
-                results[idx] = result
-
-                if result.status == "success":
-                    provenance = (
-                        self._read_generation_provenance(result.local_path)
-                        if result.local_path else {}
-                    )
-                    role_argument = (
-                        provenance.get("image_role")
-                        if "image_role" in provenance else _REFERENCE_ROLE_UNSET
-                    )
-                    result.reference_chain_depth = self._next_reference_depth(
-                        shot,
-                        incoming_prev_shot,
-                        incoming_last_frame,
-                        reference_role=role_argument,
-                        reference_fingerprints=provenance.get('reference_fingerprints'),
-                        reference_source_fingerprints=provenance.get('reference_source_fingerprints'),
-                    )
-                    shot["output_reference_depth"] = result.reference_chain_depth
-                    self._notify_progress(result)
-                    accepted_last_frames[idx] = result.last_frame_url
-                    if result.observed_end_state:
-                        shot["observed_end_state"] = result.observed_end_state
-
-                    semantic_label = (
-                        "通过" if result.semantic_accepted is True
-                        else "未启用" if result.semantic_accepted is None
-                        else "未通过"
-                    )
-                    print(
-                        f"     ✓ Shot {shot['shot_id']} 完成 (技术质量: {result.technical_quality_score}, "
-                        f"语义验收: {semantic_label}, 模型: {result.model_used})"
-                    )
-                    if shot.get("extract_character_ref") and not self.semantic_reviewer:
-                        await self._extract_character_ref(shot, result.local_path, storyboard)
-                    accepted_prev_shots[idx] = {
-                        **shot,
-                        '_accepted_video_path': resolve_presentation(result.local_path, shot, self.output_dir),
-                    }
-                elif result.status == "running" and pending_result is None:
-                    pending_result = result
-                elif result.status != "success" and failed_shot is None:
-                    failed_shot = (int(shot["shot_id"]), result)
-
-            if pending_result is not None:
-                print(
-                    f"     ⏸ 远端任务 {pending_result.provider_task_id or 'unknown'} "
-                    "状态未决，暂停后续镜头"
-                )
-                raise RemoteTaskPendingError(pending_result, self.output_dir)
-            if failed_shot is not None:
-                sid, bad = failed_shot
-                print(f"     ✗ 失败: {bad.errors[-1] if bad.errors else 'unknown'}")
-                raise RuntimeError(
-                    f"Shot {sid} 生成失败，已停止后续镜头；"
-                    "失败镜头不会成为连续性参考"
-                )
+            await self._settle_wave_outcomes(
+                wave=wave,
+                raw_outcomes=raw_outcomes,
+                shots=shots,
+                storyboard=storyboard,
+                results=results,
+                accepted_last_frames=accepted_last_frames,
+                accepted_prev_shots=accepted_prev_shots,
+            )
 
         return results
+
+    async def _settle_wave_outcomes(
+        self,
+        *,
+        wave,
+        raw_outcomes: list,
+        shots: list[dict],
+        storyboard: dict,
+        results: list[ShotResult],
+        accepted_last_frames: dict[int, Optional[str]],
+        accepted_prev_shots: dict[int, dict],
+    ) -> None:
+        """先落盘同波次全部已完成镜头的交接与账本状态，再统一上报异常/挂起/失败。"""
+        wave_exceptions: list[BaseException] = []
+        pending_result: ShotResult | None = None
+        failed_shot: tuple[int, ShotResult] | None = None
+
+        for outcome in raw_outcomes:
+            if isinstance(outcome, BaseException):
+                wave_exceptions.append(outcome)
+                continue
+            idx, incoming_last_frame, incoming_prev_shot, result = outcome
+            shot = shots[idx]
+            results[idx] = result
+
+            if result.status == "success":
+                provenance = (
+                    self._read_generation_provenance(result.local_path)
+                    if result.local_path else {}
+                )
+                role_argument = (
+                    provenance.get("image_role")
+                    if "image_role" in provenance else _REFERENCE_ROLE_UNSET
+                )
+                result.reference_chain_depth = self._next_reference_depth(
+                    shot,
+                    incoming_prev_shot,
+                    incoming_last_frame,
+                    reference_role=role_argument,
+                    reference_fingerprints=provenance.get('reference_fingerprints'),
+                    reference_source_fingerprints=provenance.get('reference_source_fingerprints'),
+                )
+                shot["output_reference_depth"] = result.reference_chain_depth
+                self._notify_progress(result)
+                accepted_last_frames[idx] = result.last_frame_url
+                if result.observed_end_state:
+                    shot["observed_end_state"] = result.observed_end_state
+
+                semantic_label = (
+                    "通过" if result.semantic_accepted is True
+                    else "未启用" if result.semantic_accepted is None
+                    else "未通过"
+                )
+                print(
+                    f"     ✓ Shot {shot['shot_id']} 完成 (技术质量: {result.technical_quality_score}, "
+                    f"语义验收: {semantic_label}, 模型: {result.model_used})"
+                )
+                if shot.get("extract_character_ref") and not self.semantic_reviewer:
+                    await self._extract_character_ref(shot, result.local_path, storyboard)
+                accepted_prev_shots[idx] = {
+                    **shot,
+                    '_accepted_video_path': resolve_presentation(result.local_path, shot, self.output_dir),
+                }
+            elif result.status == "running" and pending_result is None:
+                pending_result = result
+            elif result.status != "success" and failed_shot is None:
+                failed_shot = (int(shot["shot_id"]), result)
+
+        if wave_exceptions:
+            # 优先保留状态持久化失败或挂起任务异常，避免掩盖不可恢复的账本问题
+            for exc_type in (ProgressPersistenceError, RemoteTaskPendingError, PaidTakeBudgetExhaustedError):
+                for exc in wave_exceptions:
+                    if isinstance(exc, exc_type):
+                        raise exc
+            raise wave_exceptions[0]
+
+        if pending_result is not None:
+            print(
+                f"     ⏸ 远端任务 {pending_result.provider_task_id or 'unknown'} "
+                "状态未决，暂停后续镜头"
+            )
+            raise RemoteTaskPendingError(pending_result, self.output_dir)
+        if failed_shot is not None:
+            sid, bad = failed_shot
+            print(f"     ✗ 失败: {bad.errors[-1] if bad.errors else 'unknown'}")
+            raise RuntimeError(
+                f"Shot {sid} 生成失败，已停止后续镜头；"
+                "失败镜头不会成为连续性参考"
+            )
 
     @staticmethod
     def _normalize_continuity(shots: list[dict]) -> None:
@@ -642,9 +683,13 @@ class VideoGenerator:
                     )
                     execution = execution_intent(shot)
                     if resume_descriptor is None:
-                        materials = hosting.enter_context(submission_materials(
-                            image_urls, role, execution, self.output_dir,
-                            strict_generated=getattr(self.api, 'requires_original_materials', False)))
+                        materials = await asyncio.to_thread(
+                            hosting.enter_context,
+                            submission_materials(
+                                image_urls, role, execution, self.output_dir,
+                                strict_generated=getattr(self.api, 'requires_original_materials', False),
+                            ),
+                        )
                     else:
                         materials = material_plan(image_urls, role, execution=execution)
                     if materials and motion:
@@ -1942,9 +1987,11 @@ class VideoGenerator:
         identities = self.identity_observations.references(self.character_refs, shot.get('characters', []))
         refs, role = resolve_image_references(shot, prev_last_frame, prev_shot, identities)
         anchor_path = shot.get("_keyframe_anchor_path")
+        same_scene_prev = prev_shot is not None and _scene_id(shot) == _scene_id(prev_shot)
         if (
             anchor_path
             and os.path.isfile(anchor_path)
+            and not same_scene_prev
             and str(shot.get("continuity_from_previous") or "").strip().lower() != "seamless"
         ):
             if not refs:
@@ -2529,10 +2576,11 @@ class VideoGenerator:
         crop_boxes: Mapping[str, tuple[float, float, float, float]],
         shot: dict | None = None,
     ) -> None:
-        self.identity_observations.register(shot_id=shot_id, video_path=video_path,
-            crop_boxes=crop_boxes, shot=shot, anchors=self.character_refs,
-            hashes=self.character_ref_hashes, extract_frame=extract_frame,
-            safe_filename=self._safe_character_filename)
+        with self._state_lock:
+            self.identity_observations.register(shot_id=shot_id, video_path=video_path,
+                crop_boxes=crop_boxes, shot=shot, anchors=self.character_refs,
+                hashes=self.character_ref_hashes, extract_frame=extract_frame,
+                safe_filename=self._safe_character_filename)
 
     @staticmethod
     def _safe_character_filename(name: str) -> str:

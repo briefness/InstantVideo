@@ -342,6 +342,33 @@
       </form>
     </dialog>
 
+    <dialog id="action-dialog" class="create-dialog action-dialog">
+      <form id="action-dialog-form" method="dialog">
+        <header class="dialog-header">
+          <div>
+            <span class="eyebrow">Confirm</span>
+            <h2 id="action-dialog-title">确认操作</h2>
+          </div>
+          <button class="icon-button" id="action-dialog-close" type="button" title="关闭">
+            <svg aria-hidden="true"><use href="#icon-x"></use></svg>
+            <span class="sr-only">关闭</span>
+          </button>
+        </header>
+        <div class="dialog-body action-dialog-body">
+          <p id="action-dialog-message" class="action-dialog-message"></p>
+          <label id="action-dialog-input-wrap" class="field full-field" hidden>
+            <span id="action-dialog-input-label">数量</span>
+            <input id="action-dialog-input" type="number" min="1" step="1" inputmode="numeric" />
+          </label>
+          <p id="action-dialog-error" class="form-error" role="alert" hidden></p>
+        </div>
+        <footer class="dialog-footer">
+          <button class="secondary-button" id="action-dialog-cancel" type="button">取消</button>
+          <button class="primary-button" id="action-dialog-confirm" type="submit">确认</button>
+        </footer>
+      </form>
+    </dialog>
+
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <script src="/static/app.js" defer></script>
   </body>

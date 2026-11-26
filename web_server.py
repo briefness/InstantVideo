@@ -144,15 +144,26 @@ def _run_summary(
                 video_url = None
                 if state.get('semantic_accepted') is not None:
                     errors.append('镜头呈现文件缺失或已变化，暂不可预览；原片保留。')
+        from pipeline.provider_prompt import has_explicit_action_contract
+
+        action_contract = bool(detail and has_explicit_action_contract(detail))
+        previs_url: str | None = None
+        if str(shot_id).isdigit():
+            cont_data = _read_json(workspace / "continuations" / f"shot_{int(shot_id):03d}.json")
+            previs_sha = ((cont_data or {}).get("successor_previs") or {}).get("sha256")
+            if isinstance(previs_sha, str) and len(previs_sha) == 64:
+                previs_url = _media_url(run_id, workspace, f"successor_previs/{previs_sha}.mp4")
         shots.append(
             {
                 "shot_id": state.get("shot_id", shot_id),
                 "status": state.get("status", "pending"),
                 "duration": detail.get("duration"),
                 "scene_description": detail.get("scene_description", ""),
+                "visual_description": detail.get("visual_description", ""),
                 "primary_action": detail.get("primary_action", ""),
                 "prompt_en": detail.get("prompt_en", ""),
                 "subtitle_text": detail.get("subtitle_text", ""),
+                "has_action_contract": action_contract,
                 "camera": (detail.get("camera") or {}).get("composition", "")
                 if isinstance(detail.get("camera"), dict)
                 else "",
@@ -160,6 +171,7 @@ def _run_summary(
                 "technical_quality_score": state.get("technical_quality_score", 0),
                 "semantic_accepted": state.get("semantic_accepted"),
                 "review_warnings": state.get('review_warnings', []),
+                "rejection_evidence": state.get("rejection_evidence", []),
                 "attempts": state.get("attempts", 0),
                 "errors": errors,
                 "video_url": video_url,
@@ -168,6 +180,7 @@ def _run_summary(
                     _media_url(run_id, workspace, f"anchors/shot_{int(shot_id):03d}_anchor.png")
                     if str(shot_id).isdigit() else None
                 ),
+                "previs_url": previs_url,
                 "take_history": [
                     {
                         "take_id": item.get("take_id"),
@@ -445,7 +458,8 @@ async def list_runs(request: web.Request) -> web.Response:
 
 async def get_run(request: web.Request) -> web.Response:
     workspace = _workspace_path(request.app[OUTPUT_ROOT_KEY], request.match_info["run_id"])
-    summary = _run_summary(
+    summary = await asyncio.to_thread(
+        _run_summary,
         workspace,
         active=workspace.name in request.app[ACTIVE_RUNS_KEY],
     )
@@ -555,7 +569,10 @@ async def update_storyboard(request: web.Request) -> web.Response:
             for shot in storyboard.get("shots", [])
             if isinstance(shot, dict) and shot.get("shot_id") is not None
         }
-        editable_fields = ("scene_description", "prompt_en", "subtitle_text")
+        from pipeline.provider_prompt import has_explicit_action_contract
+
+        legacy_editable_fields = ("scene_description", "prompt_en", "visual_description", "subtitle_text")
+        contract_editable_fields = ("visual_description", "subtitle_text")
         for patch in shot_updates:
             if not isinstance(patch, dict) or "shot_id" not in patch:
                 return _json_error("每个镜头修改项必须包含 shot_id")
@@ -566,7 +583,20 @@ async def update_storyboard(request: web.Request) -> web.Response:
             target = by_id.get(sid)
             if target is None:
                 return _json_error(f"镜头 {sid} 不存在于分镜草稿中")
-            for field in editable_fields:
+            is_contract = has_explicit_action_contract(target)
+            if is_contract:
+                for blocked in ("scene_description", "prompt_en"):
+                    if blocked in patch:
+                        incoming = patch[blocked]
+                        if not isinstance(incoming, str):
+                            return _json_error(f"镜头 {sid} 的 {blocked} 必须为字符串")
+                        if incoming.strip() != str(target.get(blocked) or "").strip():
+                            return _json_error(
+                                f"镜头 {sid} 使用结构化动作合约，修改 {blocked} 不会改变视频指令；"
+                                "请编辑 visual_description 或 subtitle_text"
+                            )
+            allowed = contract_editable_fields if is_contract else legacy_editable_fields
+            for field in allowed:
                 if field in patch:
                     val = patch[field]
                     if not isinstance(val, str):

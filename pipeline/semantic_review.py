@@ -685,14 +685,38 @@ class SemanticTakeReviewer:
             except (ValueError, TypeError, KeyError) as exc:
                 raise SemanticReviewUnavailableError(str(exc)) from exc
         if getattr(config, 'SEMANTIC_REVIEW_PRESCREEN_ENABLED', False) and primary_replay is None:
+            from pipeline.fs_utils import atomic_write_json
             from tools.media_prescreen import prescreen_video
-            prescreen = prescreen_video(video_path)
+            win_start = window.get('start_seconds') if isinstance(window, dict) else None
+            win_end = (
+                window.get('end_seconds')
+                if isinstance(window, dict) and window.get('end_seconds') is not None
+                else (window.get('duration') if isinstance(window, dict) else None)
+            )
+            prescreen = prescreen_video(
+                video_path,
+                start_seconds=win_start,
+                end_seconds=win_end,
+            )
             if not prescreen.passed:
                 reason = "本地 L1 视觉初筛未通过（已跳过高成本 VLM 调用）: " + "；".join(prescreen.issues)
                 required_entities_map = {
                     str(entity): False
                     for entity in (contract.get("required_visible_entities") or [])
                 }
+                self.cache_dir.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(
+                    self.cache_dir / f"{video_hash}.prescreen.json",
+                    {
+                        "version": "prescreen-audit-v1",
+                        "video_hash": video_hash,
+                        "contract_hash": contract_hash,
+                        "passed": False,
+                        "issues": prescreen.issues,
+                        "metrics": prescreen.metrics,
+                        "window": {"start_seconds": win_start, "end_seconds": win_end},
+                    },
+                )
                 return SemanticReview(
                     accepted=False,
                     required_entities_visible=required_entities_map,

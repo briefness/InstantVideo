@@ -68,14 +68,24 @@ class AnchorImageAPI:
         output_path: str | Path,
         aspect_ratio: str = "16:9",
         size: str | None = None,
+        reference_images: list[str] | None = None,
     ) -> GeneratedAnchorImage:
         """Generate a single anchor image and write it atomically to *output_path*."""
         resolved_size = size or self.size_for_ratio(aspect_ratio)
-        raw_bytes = await asyncio.to_thread(
-            self._generate_bytes_sync,
-            prompt=prompt,
-            size=resolved_size,
-        )
+        refs = [str(p) for p in (reference_images or []) if p and Path(p).is_file()]
+        if refs:
+            raw_bytes = await asyncio.to_thread(
+                self._generate_with_references_sync,
+                prompt=prompt,
+                size=resolved_size,
+                reference_images=refs,
+            )
+        else:
+            raw_bytes = await asyncio.to_thread(
+                self._generate_bytes_sync,
+                prompt=prompt,
+                size=resolved_size,
+            )
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
@@ -96,6 +106,41 @@ class AnchorImageAPI:
             size=resolved_size,
         )
 
+    @staticmethod
+    def _encode_reference_data_uri(path: str | Path) -> str:
+        file_path = Path(path)
+        suffix = file_path.suffix.lower()
+        mime = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(
+            suffix, "image/png"
+        )
+        encoded = base64.b64encode(file_path.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{encoded}"
+
+    def _generate_with_references_sync(
+        self,
+        *,
+        prompt: str,
+        size: str,
+        reference_images: list[str],
+    ) -> bytes:
+        """Attempt character-conditioned image generation; fall back gracefully if unsupported."""
+        if type(self)._generate_bytes_sync is not AnchorImageAPI._generate_bytes_sync:
+            return self._generate_bytes_sync(prompt=prompt, size=size)
+        client = self._get_client()
+        encoded_refs = [self._encode_reference_data_uri(p) for p in reference_images[:4]]
+        image_payload: str | list[str] = encoded_refs[0] if len(encoded_refs) == 1 else encoded_refs
+        try:
+            response = client.images.generate(
+                model=self.model,
+                prompt=prompt,
+                size=size,
+                response_format="b64_json",
+                extra_body={"image": image_payload},
+            )
+            return self._extract_image_bytes(response)
+        except Exception:
+            return self._generate_bytes_sync(prompt=prompt, size=size)
+
     def _generate_bytes_sync(self, *, prompt: str, size: str) -> bytes:
         client = self._get_client()
         response = client.images.generate(
@@ -104,6 +149,10 @@ class AnchorImageAPI:
             size=size,
             response_format="b64_json",
         )
+        return self._extract_image_bytes(response)
+
+    @staticmethod
+    def _extract_image_bytes(response: object) -> bytes:
         data = getattr(response, "data", None) or []
         if not data:
             raise RuntimeError("锚图生成接口返回空数据")

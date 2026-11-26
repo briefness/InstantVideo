@@ -67,9 +67,10 @@ def analyze_shot_dependencies(
                     and not has_own_anchor
                 )
             )
-            # Same-scene shots without their own pre-locked anchor, seamless shots, or
-            # observed-continuation shots require the previous shot's real tail & observed state.
-            if is_seamless or has_strict_continuation or (same_scene and not has_own_anchor):
+            # Same-scene shots, seamless shots, and observed-continuation shots ALWAYS require
+            # the previous shot's real tail frame & observed end state. Even with pre-generated
+            # anchors, never break same-scene continuity by parallelizing adjacent same-scene shots.
+            if is_seamless or has_strict_continuation or same_scene:
                 deps.add(idx - 1)
                 uses_prev = True
 

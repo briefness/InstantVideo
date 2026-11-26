@@ -26,6 +26,7 @@ class ObjectStorageConfig:
     access_key: str
     secret_key: str
     prefix: str = "seedance-previs"
+    addressing_style: str = "path"  # "path" | "virtual"
 
 
 def load_object_storage_config() -> ObjectStorageConfig | None:
@@ -35,8 +36,11 @@ def load_object_storage_config() -> ObjectStorageConfig | None:
     access_key = (os.getenv("SEEDANCE_OBJECT_STORAGE_ACCESS_KEY") or "").strip()
     secret_key = (os.getenv("SEEDANCE_OBJECT_STORAGE_SECRET_KEY") or "").strip()
     prefix = (os.getenv("SEEDANCE_OBJECT_STORAGE_PREFIX") or "seedance-previs").strip("/")
+    addressing_style = (os.getenv("SEEDANCE_OBJECT_STORAGE_ADDRESSING_STYLE") or "path").strip().lower()
     if not (endpoint and bucket and access_key and secret_key):
         return None
+    if addressing_style not in {"path", "virtual"}:
+        raise ValueError("SEEDANCE_OBJECT_STORAGE_ADDRESSING_STYLE 必须为 path 或 virtual")
     parsed = urlparse(endpoint)
     if parsed.scheme != "https" or not parsed.netloc:
         raise ValueError("SEEDANCE_OBJECT_STORAGE_ENDPOINT 必须为有效的 https:// 地址")
@@ -47,6 +51,7 @@ def load_object_storage_config() -> ObjectStorageConfig | None:
         access_key=access_key,
         secret_key=secret_key,
         prefix=prefix,
+        addressing_style=addressing_style,
     )
 
 
@@ -84,9 +89,19 @@ def presign_url(
     datestamp = ts.strftime("%Y%m%d")
 
     parsed = urlparse(cfg.endpoint)
-    host = parsed.netloc
     clean_key = object_key.lstrip("/")
-    canonical_uri = f"/{quote(cfg.bucket, safe='')}/{quote(clean_key, safe='/')}"
+    if cfg.addressing_style == "virtual":
+        if parsed.netloc.lower().startswith(f"{cfg.bucket.lower()}."):
+            host = parsed.netloc
+            base_url = cfg.endpoint
+        else:
+            host = f"{cfg.bucket}.{parsed.netloc}"
+            base_url = f"{parsed.scheme}://{host}"
+        canonical_uri = f"/{quote(clean_key, safe='/')}"
+    else:
+        host = parsed.netloc
+        base_url = cfg.endpoint
+        canonical_uri = f"/{quote(cfg.bucket, safe='')}/{quote(clean_key, safe='/')}"
     credential_scope = f"{datestamp}/{cfg.region}/s3/aws4_request"
 
     query_params = {
@@ -117,7 +132,7 @@ def presign_url(
         string_to_sign.encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
-    return f"{cfg.endpoint}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}"
+    return f"{base_url}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}"
 
 
 def upload_and_presign(
@@ -126,8 +141,9 @@ def upload_and_presign(
     cfg: ObjectStorageConfig | None = None,
     expires_seconds: int = 3600,
     timeout: int = 120,
-) -> dict[str, str]:
-    """Upload *local_path* via presigned PUT and return a short-lived presigned GET URL."""
+    skip_head_check: bool = False,
+) -> dict[str, object]:
+    """Upload *local_path* via presigned PUT (deduped via HEAD) and return a presigned GET URL."""
     resolved_cfg = cfg or load_object_storage_config()
     if resolved_cfg is None:
         raise ValueError("未配置对象存储凭据 (SEEDANCE_OBJECT_STORAGE_*)")
@@ -135,21 +151,35 @@ def upload_and_presign(
     if not path.is_file():
         raise FileNotFoundError(f"待上传文件不存在: {path}")
 
+    local_size = path.stat().st_size
     with path.open("rb") as handle:
         sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
     suffix = path.suffix.lower() or ".mp4"
     object_key = f"{resolved_cfg.prefix}/{sha256}{suffix}" if resolved_cfg.prefix else f"{sha256}{suffix}"
-    put_url = presign_url(resolved_cfg, method="PUT", object_key=object_key, expires_seconds=min(600, expires_seconds))
-    content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
-    with path.open("rb") as handle:
-        resp = requests.put(
-            put_url,
-            data=handle,
-            headers={"Content-Type": content_type},
-            timeout=timeout,
-        )
-        resp.raise_for_status()
+    reused = False
+    if not skip_head_check:
+        head_url = presign_url(resolved_cfg, method="HEAD", object_key=object_key, expires_seconds=min(300, expires_seconds))
+        try:
+            head_resp = requests.head(head_url, timeout=min(15, timeout), allow_redirects=False)
+            remote_len = head_resp.headers.get("Content-Length")
+            if head_resp.status_code == 200 and remote_len is not None and remote_len.isdecimal() and int(remote_len) == local_size:
+                reused = True
+        except requests.RequestException:
+            reused = False
+
+    if not reused:
+        put_url = presign_url(resolved_cfg, method="PUT", object_key=object_key, expires_seconds=min(600, expires_seconds))
+        content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+        with path.open("rb") as handle:
+            resp = requests.put(
+                put_url,
+                data=handle,
+                headers={"Content-Type": content_type},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
 
     get_url = presign_url(resolved_cfg, method="GET", object_key=object_key, expires_seconds=expires_seconds)
     return {
@@ -157,4 +187,5 @@ def upload_and_presign(
         "sha256": sha256,
         "object_key": object_key,
         "bucket": resolved_cfg.bucket,
+        "reused": reused,
     }

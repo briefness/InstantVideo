@@ -43,9 +43,16 @@ def _safe_slug(name: str) -> str:
     return slug or hashlib.sha256(str(name).encode("utf-8")).hexdigest()[:12]
 
 
-def _prompt_fingerprint(prompt: str, model: str, size: str) -> str:
-    payload = json.dumps({"prompt": prompt, "model": model, "size": size}, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+def _prompt_fingerprint(
+    prompt: str,
+    model: str,
+    size: str,
+    reference_hashes: list[str] | None = None,
+) -> str:
+    payload: dict[str, Any] = {"prompt": prompt, "model": model, "size": size}
+    if reference_hashes:
+        payload["reference_hashes"] = list(reference_hashes)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _character_anchor_prompt(character: dict, style: str) -> str:
@@ -70,14 +77,31 @@ def _character_anchor_prompt(character: dict, style: str) -> str:
 def _shot_anchor_prompt(shot: dict, storyboard: dict) -> str:
     style = str(storyboard.get("style") or storyboard.get("mood") or "cinematic").strip()
     prompt_en = str(shot.get("prompt_en") or "").strip()
+    visual_desc = str(shot.get("visual_description") or "").strip()
     scene_desc = str(shot.get("scene_description") or "").strip()
     lighting = str(shot.get("lighting") or "").strip()
     camera = shot.get("camera") if isinstance(shot.get("camera"), dict) else {}
     framing = str(camera.get("start_framing") or camera.get("composition") or "").strip()
-    base = prompt_en or scene_desc or f"Shot {shot.get('shot_id')}"
+    base = prompt_en or visual_desc or scene_desc or f"Shot {shot.get('shot_id')}"
+    char_catalog = {
+        str(c.get("name") or "").strip(): c
+        for c in (storyboard.get("characters") or [])
+        if isinstance(c, dict) and str(c.get("name") or "").strip()
+    }
+    char_notes = []
+    for cname in shot.get("characters") or []:
+        c = char_catalog.get(str(cname).strip())
+        if not c:
+            continue
+        appearance = str(c.get("appearance") or c.get("description") or "").strip()
+        outfit = str(c.get("outfit") or c.get("costume") or "").strip()
+        if appearance or outfit:
+            char_notes.append(f"{cname} ({', '.join(filter(None, [appearance, outfit]))})")
     parts = [
         "Cinematic film keyframe still",
         base,
+        f"visual details: {visual_desc}" if visual_desc and visual_desc != base else "",
+        f"characters consistent with reference: {'; '.join(char_notes)}" if char_notes else "",
         f"framing: {framing}" if framing else "",
         f"lighting: {lighting}" if lighting else "",
         f"style: {style}" if style else "",
@@ -86,8 +110,8 @@ def _shot_anchor_prompt(shot: dict, storyboard: dict) -> str:
     return ", ".join(part for part in parts if part)
 
 
-def _is_shot_anchor_eligible(shot: dict, index: int) -> bool:
-    """Seamless continuation shots inherit the prior clip's true tail frame, not a fresh T2I still."""
+def _is_shot_anchor_eligible(shot: dict, index: int, prev_shot: dict | None = None) -> bool:
+    """Seamless and same-scene follow-up shots inherit the prior clip's real tail frame, not a fresh T2I still."""
     if index == 0:
         return True
     continuity = str(shot.get("continuity_from_previous") or "").strip().lower()
@@ -95,6 +119,10 @@ def _is_shot_anchor_eligible(shot: dict, index: int) -> bool:
         return False
     if shot.get("reference_view"):
         return False
+    if prev_shot is not None:
+        from pipeline.storyboard import _scene_id
+        if _scene_id(shot) == _scene_id(prev_shot):
+            return False
     return True
 
 
@@ -244,12 +272,24 @@ async def prepare_keyframe_anchors(
     shots = storyboard.get("shots") or []
 
     async def _ensure_shot_anchor(idx: int, shot: dict) -> tuple[int, str] | None:
-        if not _is_shot_anchor_eligible(shot, idx):
+        prev_shot = shots[idx - 1] if idx > 0 else None
+        if not _is_shot_anchor_eligible(shot, idx, prev_shot):
             return None
         shot_id = int(shot["shot_id"])
         prompt = _shot_anchor_prompt(shot, storyboard)
         size = api.size_for_ratio(aspect_ratio)
-        fp = _prompt_fingerprint(prompt, api.model, size)
+        shot_char_refs = [
+            result.character_anchors[str(cname).strip()]
+            for cname in (shot.get("characters") or [])
+            if str(cname).strip() in result.character_anchors
+        ]
+        ref_hashes = [
+            manifest["characters"][str(cname).strip()]["sha256"]
+            for cname in (shot.get("characters") or [])
+            if str(cname).strip() in manifest["characters"]
+            and manifest["characters"][str(cname).strip()].get("sha256")
+        ]
+        fp = _prompt_fingerprint(prompt, api.model, size, reference_hashes=ref_hashes or None)
         target = anchors_dir / f"shot_{shot_id:03d}_anchor.png"
         cached = manifest["shots"].get(str(shot_id))
         if (
@@ -267,6 +307,7 @@ async def prepare_keyframe_anchors(
                 output_path=target,
                 aspect_ratio=aspect_ratio,
                 size=size,
+                reference_images=shot_char_refs or None,
             )
         ok, reason = validate_anchor_image(generated.path)
         if not ok:
@@ -278,6 +319,7 @@ async def prepare_keyframe_anchors(
             "fingerprint": fp,
             "model": generated.model,
             "size": generated.size,
+            "character_reference_hashes": ref_hashes,
         }
         result.generated_count += 1
         return shot_id, generated.path
