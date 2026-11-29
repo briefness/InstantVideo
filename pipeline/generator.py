@@ -2625,8 +2625,9 @@ class VideoGenerator:
         if character.get("reference_mode", "identity") != "identity":
             print(f"     ⚠ 跳过角色参考: {char_name} 不是 identity 角色")
             return
-        if char_name in self.character_refs:
-            return
+        with self._state_lock:
+            if char_name in self.character_refs:
+                return
 
         filename = self._safe_character_filename(char_name)
         ref_path = str(self.output_dir / "character_refs" / f"{filename}.jpg")
@@ -2639,15 +2640,18 @@ class VideoGenerator:
         midpoint = window['midpoint_seconds'] if window else get_video_duration(presented) * 0.5
         extract_frame(presented, ref_path, timestamp=midpoint)
         digest = hashlib.sha256(Path(ref_path).read_bytes()).hexdigest()
-        existing = self.character_ref_hashes.get(digest)
-        if existing and existing != char_name:
-            print(
-                f"     ⚠ 拒绝重复角色参考: {char_name} 与 {existing} 使用了同一画面"
-            )
-            Path(ref_path).unlink(missing_ok=True)
-            return
-        self.character_refs[char_name] = ref_path
-        self.character_ref_hashes[digest] = char_name
+        with self._state_lock:
+            if char_name in self.character_refs:
+                return
+            existing = self.character_ref_hashes.get(digest)
+            if existing and existing != char_name:
+                print(
+                    f"     ⚠ 拒绝重复角色参考: {char_name} 与 {existing} 使用了同一画面"
+                )
+                Path(ref_path).unlink(missing_ok=True)
+                return
+            self.character_refs[char_name] = ref_path
+            self.character_ref_hashes[digest] = char_name
         bind_derivation(ref_path, video_path, kind='identity', timestamp=midpoint,
                         character=char_name, box=source_box(video_path, shot, self.output_dir))
         print(f"     📸 角色参考帧已提取: {char_name} → {ref_path}")

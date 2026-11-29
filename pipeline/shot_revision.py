@@ -44,9 +44,32 @@ def copy_inputs(root, dest, prefixes, hashes):
     for path in root.iterdir():
         if path.name in names or (path.suffix == '.json' and path.name.startswith(('planning_', 'scene_binding_'))):
             copy(path)
-    for directory in ('visual_assets', 'motion_previs', 'reference_views', 'spatial_guidance'):
+    for directory in ('visual_assets', 'motion_previs', 'reference_views', 'spatial_guidance', 'anchors'):
         for path in (root/directory).rglob('*'):
-            if path.is_file():
+            if path.is_file() and not path.is_symlink():
+                copy(path)
+    # Copy only canonical or retained-shot character reference observations (never rejected/redone shots)
+    char_refs_dir = root / 'character_refs'
+    if char_refs_dir.is_dir():
+        from pipeline.sealed_receipt import read_sealed_json
+        for path in char_refs_dir.rglob('*'):
+            if not path.is_file() or path.is_symlink() or path.name.endswith('.material.json'):
+                continue
+            rel_parts = path.relative_to(char_refs_dir).parts
+            if len(rel_parts) >= 2 and rel_parts[0] == 'observations':
+                if rel_parts[1] not in hashes:
+                    continue
+            mat_path = Path(str(path) + '.material.json')
+            if mat_path.is_file():
+                try:
+                    mat_record = read_sealed_json(mat_path)
+                    if mat_record.get('video_sha256') not in hashes:
+                        continue
+                except Exception:
+                    continue
+                copy(path)
+                copy(mat_path)
+            elif len(rel_parts) == 1:
                 copy(path)
     for shot_id in prefixes:
         stem = f'shot_{shot_id:03d}'
@@ -56,6 +79,17 @@ def copy_inputs(root, dest, prefixes, hashes):
             for path in (root/folder).glob(pattern):
                 if path.is_file():
                     copy(path)
+        cont_file = root / 'continuations' / f'{stem}.json'
+        if cont_file.is_file():
+            try:
+                cont_data = json.loads(local(root, cont_file).read_text())
+                previs_sha = ((cont_data.get('successor_previs') if isinstance(cont_data, dict) else None) or {}).get('sha256')
+                if isinstance(previs_sha, str) and len(previs_sha) == 64:
+                    previs_mp4 = root / 'successor_previs' / f'{previs_sha}.mp4'
+                    if previs_mp4.is_file():
+                        copy(previs_mp4)
+            except (OSError, ValueError, TypeError):
+                pass
     for path in (root/'presentations').glob('*.json'):
         data = json.loads(local(root,path).read_text())
         if data['identity']['shot_id'] in prefixes:

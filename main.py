@@ -45,7 +45,7 @@ def main():
     parser.add_argument("--resolution", choices=config.SUPPORTED_RESOLUTIONS)
     parser.add_argument("--ratio", choices=config.SUPPORTED_ASPECT_RATIOS)
     parser.add_argument("--style",
-                        help="视频风格 (cinematic/energetic/warm/cold/dramatic/futuristic)")
+                        help="视频风格 (cinematic/energetic/warm/cold/dramatic/futuristic/premium)")
     parser.add_argument("--music", default=None, help="背景音乐文件路径")
     parser.add_argument("--motion-control", choices=["auto", "text_guided", "reference_motion"],
                         help="动作控制：auto 遵循需求；reference_motion 必须先准备可用动作参考")
@@ -87,6 +87,8 @@ def main():
             args.take_policy,
             args.delivery_mode,
             args.planning_repair,
+            args.pregen_anchors,
+            args.parallel_waves,
         ]
         if any(value is not None for value in overrides):
             parser.error(

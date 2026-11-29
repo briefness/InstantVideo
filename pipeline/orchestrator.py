@@ -468,23 +468,40 @@ class VideoPipeline:
         lines = []
         idx = 1
 
-        for shot in storyboard["shots"]:
+        total_end = sum(
+            getattr(self, '_shot_media_durations', {}).get(s["shot_id"], s["duration"])
+            for s in storyboard["shots"]
+        ) - sum(
+            t[1] for t in (getattr(self, '_transitions', None) or [])[: max(0, len(storyboard["shots"]) - 1)]
+        )
+        voiced_shots = [shot for shot in storyboard["shots"] if shot.get("subtitle_text", "")]
+        for pos, shot in enumerate(voiced_shots):
             text = shot.get("subtitle_text", "")
-            if not text:
-                continue
-
             base_start = shot_starts.get(shot["shot_id"], 0.0)
-            start = base_start + 0.5  # 延迟 0.5s 出现
+            media_duration = getattr(self, '_shot_media_durations', {}).get(
+                shot["shot_id"], shot["duration"]
+            )
+            lead_in = min(0.5, max(0.0, media_duration * 0.2))
+            start = base_start + lead_in
 
             if shot["shot_id"] in vo_dur_map:
-                # 有口播 → 字幕跟语音时长走
-                end = start + vo_dur_map[shot["shot_id"]]
+                raw_end = start + vo_dur_map[shot["shot_id"]]
             else:
-                # 无口播 → 退回镜头时长 (兼容旧逻辑)
-                media_duration = getattr(self, '_shot_media_durations', {}).get(
-                    shot["shot_id"], shot["duration"]
+                raw_end = base_start + media_duration - lead_in
+
+            # Clamp cue end so adjacent subtitles never overlap or exceed total film duration
+            ceiling = total_end if total_end > start + 0.2 else raw_end
+            if pos + 1 < len(voiced_shots):
+                next_shot = voiced_shots[pos + 1]
+                next_base = shot_starts.get(next_shot["shot_id"], ceiling)
+                next_dur = getattr(self, '_shot_media_durations', {}).get(
+                    next_shot["shot_id"], next_shot["duration"]
                 )
-                end = base_start + media_duration - 0.5
+                next_start = next_base + min(0.5, max(0.0, next_dur * 0.2))
+                if next_start > start + 0.25:
+                    ceiling = min(ceiling, next_start - 0.05)
+
+            end = max(start + 0.2, min(raw_end, ceiling))
 
             lines.append(f"{idx}")
             lines.append(f"{self._fmt_time(start)} --> {self._fmt_time(end)}")

@@ -884,7 +884,11 @@ async function runCleanup() {
     });
     const count = preview.removed?.length || 0;
     if (!count) {
-      showToast("没有可清理的旧失败工作区");
+      showToast(
+        preview.skipped_protected
+          ? `没有可清理的空失败任务（已自动保护 ${preview.skipped_protected} 个含付费素材或待确认草稿的工作区）`
+          : "没有可清理的旧失败工作区",
+      );
       return;
     }
     const mb = (preview.reclaimed_bytes / (1024 * 1024)).toFixed(1);

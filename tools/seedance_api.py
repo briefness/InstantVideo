@@ -253,10 +253,16 @@ class SeedanceAPI:
             from pipeline.provider_materials import material_plan
             execution = (provider_materials or {}).get('execution')
             try:
-                current_materials = material_plan(image_urls or [], image_role, live=True,
-                                                  strict_generated=True, execution=execution)
+                current_materials = await asyncio.to_thread(
+                    material_plan,
+                    image_urls or [],
+                    image_role,
+                    live=True,
+                    strict_generated=True,
+                    execution=execution,
+                )
             except (ValueError, OSError):
-                if ((execution or {}).get('successor_previs') or {}).get('transport') != 'quick_tunnel':
+                if ((execution or {}).get('successor_previs') or {}).get('transport') not in ('quick_tunnel', 'object_storage'):
                     raise
                 return {'status':'failed', 'error_type':'reference_validation',
                         'error':'创建任务前续拍素材复核失败；请求未发送'}
@@ -467,15 +473,30 @@ class SeedanceAPI:
         """下载生成的视频到本地 (URL 24h 过期, 必须立即下载，非阻塞线程 + 原子落盘)"""
         return await asyncio.to_thread(self._download_video_sync, video_url, save_path)
 
-    @staticmethod
-    def _download_video_sync(video_url: str, save_path: str) -> str:
+    _MAX_DOWNLOAD_VIDEO_BYTES = 512 * 1024 * 1024
+
+    @classmethod
+    def _download_video_sync(cls, video_url: str, save_path: str) -> str:
+        import ipaddress
         import tempfile
         from urllib.parse import urlparse
 
         parsed = urlparse(video_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        host = (parsed.hostname or "").strip().lower()
+        if parsed.scheme not in {"http", "https"} or not host:
             raise ValueError(f"无效的视频下载 URL: {video_url!r}")
+        if host in {"localhost"} or host.endswith((".localhost", ".local", ".internal")):
+            raise ValueError("禁止从本地或内网域名下载视频")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            if not ip.is_global or ip.is_multicast:
+                raise ValueError("禁止从非公网 IP 下载视频")
         target = Path(save_path)
+        if target.is_symlink():
+            raise ValueError("视频保存目标不能是符号链接")
         target.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(
             dir=str(target.parent),
@@ -483,15 +504,30 @@ class SeedanceAPI:
             suffix=".part",
         )
         try:
-            with requests.get(video_url, stream=True, timeout=120) as resp:
+            with requests.get(video_url, stream=True, timeout=120, allow_redirects=False) as resp:
                 resp.raise_for_status()
+                written = 0
                 with os.fdopen(fd, "wb") as f:
-                    for chunk in resp.iter_content(chunk_size=8192):
+                    for chunk in resp.iter_content(chunk_size=65536):
                         if chunk:
+                            written += len(chunk)
+                            if written > cls._MAX_DOWNLOAD_VIDEO_BYTES:
+                                raise ValueError("远端视频体积超出安全上限 (512 MiB)")
                             f.write(chunk)
+                    if written <= 0:
+                        raise ValueError("远端视频下载内容为空")
                     f.flush()
                     os.fsync(f.fileno())
             os.replace(tmp_name, target)
+        except requests.RequestException as exc:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            Path(tmp_name).unlink(missing_ok=True)
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            detail = f"HTTP {status}" if status else type(exc).__name__
+            raise RuntimeError(f"远端视频下载失败 ({detail})") from None
         except Exception:
             try:
                 os.close(fd)

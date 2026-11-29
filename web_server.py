@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -33,6 +34,7 @@ OUTPUT_ROOT_KEY = web.AppKey("output_root", Path)
 ACTIVE_RUNS_KEY = web.AppKey("active_runs", dict[str, asyncio.Task[None]])
 ACTIVE_CANCELLERS_KEY = web.AppKey("active_cancellers", dict[str, Callable[[], None]])
 PIPELINE_FACTORY_KEY = web.AppKey("pipeline_factory", object)
+WEB_TOKEN_KEY = web.AppKey("web_token", str | None)
 MAX_CONCURRENT_WEB_RUNS = max(1, int(os.getenv("SEEDANCE_MAX_CONCURRENT_WEB_RUNS", "4")))
 
 STYLE_OPTIONS = (
@@ -814,6 +816,7 @@ async def cleanup_runs(request: web.Request) -> web.Response:
     except (TypeError, ValueError):
         return _json_error("清理参数必须为非负数值")
     failed_only = bool(payload.get("failed_only", True))
+    include_paid = bool(payload.get("include_paid", False))
     dry_run = bool(payload.get("dry_run", True))
 
     report = await asyncio.to_thread(
@@ -822,6 +825,7 @@ async def cleanup_runs(request: web.Request) -> web.Response:
         keep_latest=keep_latest,
         older_than_days=older_than_days,
         failed_only=failed_only,
+        include_paid=include_paid,
         dry_run=dry_run,
     )
     return web.json_response(report)
@@ -847,8 +851,41 @@ def _apply_security_headers(response: web.StreamResponse) -> web.StreamResponse:
     return response
 
 
+def _expected_web_token() -> str:
+    return (os.getenv("SEEDANCE_WEB_TOKEN") or "").strip()
+
+
+def _request_has_valid_token(request: web.Request, expected: str) -> bool:
+    auth = (request.headers.get("Authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        candidate = auth[7:].strip()
+        if candidate and hmac.compare_digest(candidate, expected):
+            return True
+    header_tok = (request.headers.get("X-Seedance-Token") or "").strip()
+    if header_tok and hmac.compare_digest(header_tok, expected):
+        return True
+    cookie_tok = (request.cookies.get("seedance_token") or "").strip()
+    if cookie_tok and hmac.compare_digest(cookie_tok, expected):
+        return True
+    return False
+
+
 @web.middleware
 async def _security_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+    configured = request.app.get(WEB_TOKEN_KEY)
+    expected_token = _expected_web_token() if configured is None else configured
+    set_auth_cookie = False
+    if expected_token:
+        if request.path == "/" and request.method == "GET":
+            query_tok = (request.query.get("token") or "").strip()
+            if query_tok and hmac.compare_digest(query_tok, expected_token):
+                set_auth_cookie = True
+        elif request.path.startswith(("/api/", "/media/")):
+            if not _request_has_valid_token(request, expected_token):
+                return _apply_security_headers(
+                    _json_error("未授权访问，请提供有效的 SEEDANCE_WEB_TOKEN", status=401)
+                )
+
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
         fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if fetch_site and fetch_site not in {"same-origin", "same-site", "none"}:
@@ -864,7 +901,16 @@ async def _security_middleware(request: web.Request, handler: Any) -> web.Stream
         ) and request.content_type != "application/json":
             return _apply_security_headers(_json_error("请求 Content-Type 必须为 application/json", status=415))
 
-    return _apply_security_headers(await handler(request))
+    response = _apply_security_headers(await handler(request))
+    if set_auth_cookie:
+        response.set_cookie(
+            "seedance_token",
+            expected_token,
+            httponly=True,
+            samesite="Strict",
+            path="/",
+        )
+    return response
 
 
 async def _shutdown_active_runs(app: web.Application) -> None:
@@ -881,6 +927,7 @@ def create_app(
     *,
     output_root: Path | None = None,
     pipeline_factory: Any = VideoPipeline,
+    web_token: str | None = None,
 ) -> web.Application:
     app = web.Application(
         client_max_size=128 * 1024,
@@ -890,6 +937,7 @@ def create_app(
     app[ACTIVE_RUNS_KEY] = {}
     app[ACTIVE_CANCELLERS_KEY] = {}
     app[PIPELINE_FACTORY_KEY] = pipeline_factory
+    app[WEB_TOKEN_KEY] = None if web_token is None else web_token.strip()
     app.on_shutdown.append(_shutdown_active_runs)
     app.router.add_get("/", index)
     app.router.add_get("/api/config", get_config)
@@ -915,6 +963,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
+    if args.host not in {"127.0.0.1", "localhost", "::1"} and not _expected_web_token():
+        LOGGER.warning(
+            "Web 工作台正在监听非本机回环地址 (%s) 且未设置 SEEDANCE_WEB_TOKEN；建议配置令牌以保护付费 API 额度",
+            args.host,
+        )
     web.run_app(create_app(), host=args.host, port=args.port, print=None)
 
 

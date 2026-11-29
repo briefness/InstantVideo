@@ -147,11 +147,16 @@ def upload_and_presign(
     resolved_cfg = cfg or load_object_storage_config()
     if resolved_cfg is None:
         raise ValueError("未配置对象存储凭据 (SEEDANCE_OBJECT_STORAGE_*)")
-    path = Path(local_path).resolve()
+    raw_path = Path(local_path)
+    if raw_path.is_symlink():
+        raise ValueError("待上传文件不能是符号链接")
+    path = raw_path.resolve()
     if not path.is_file():
         raise FileNotFoundError(f"待上传文件不存在: {path}")
 
     local_size = path.stat().st_size
+    if local_size <= 0:
+        raise ValueError("待上传文件为空")
     with path.open("rb") as handle:
         sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
     suffix = path.suffix.lower() or ".mp4"
@@ -172,14 +177,22 @@ def upload_and_presign(
         put_url = presign_url(resolved_cfg, method="PUT", object_key=object_key, expires_seconds=min(600, expires_seconds))
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
 
-        with path.open("rb") as handle:
-            resp = requests.put(
-                put_url,
-                data=handle,
-                headers={"Content-Type": content_type},
-                timeout=timeout,
-            )
+        try:
+            with path.open("rb") as handle:
+                resp = requests.put(
+                    put_url,
+                    data=handle,
+                    headers={"Content-Type": content_type},
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+            if not (200 <= getattr(resp, "status_code", 200) < 300):
+                raise RuntimeError(f"对象存储 PUT 上传被拒绝 (HTTP {resp.status_code})")
             resp.raise_for_status()
+        except requests.RequestException as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            detail = f"HTTP {status}" if status else type(exc).__name__
+            raise RuntimeError(f"对象存储上传请求失败 ({detail})；已隐藏预签名凭据") from None
 
     get_url = presign_url(resolved_cfg, method="GET", object_key=object_key, expires_seconds=expires_seconds)
     return {

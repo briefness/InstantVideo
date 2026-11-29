@@ -162,10 +162,31 @@ class AnchorImageAPI:
             return base64.b64decode(b64_payload)
         url = getattr(item, "url", None)
         if url:
+            import ipaddress
+
             parsed = urlparse(url)
-            if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            host = (parsed.hostname or "").strip().lower()
+            if parsed.scheme != "https" or not host:
                 raise ValueError(f"无效的锚图下载 URL: {url!r}")
-            with requests.get(url, timeout=60) as resp:
+            if host in {"localhost"} or host.endswith((".localhost", ".local", ".internal")):
+                raise ValueError(f"无效的锚图下载 URL: {url!r}")
+            try:
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                if not ip.is_global or ip.is_multicast:
+                    raise ValueError(f"无效的锚图下载 URL: {url!r}")
+            max_bytes = 20 * 1024 * 1024
+            buf = bytearray()
+            with requests.get(url, stream=True, timeout=60, allow_redirects=False) as resp:
                 resp.raise_for_status()
-                return resp.content
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            raise ValueError("锚图体积超出 20 MiB 安全上限")
+            if not buf:
+                raise RuntimeError("锚图下载返回空数据")
+            return bytes(buf)
         raise RuntimeError("锚图响应缺少 b64_json 与 url")

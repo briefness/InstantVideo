@@ -91,16 +91,21 @@ class RunIndex:
                     except json.JSONDecodeError:
                         summary = None
                     if isinstance(summary, dict):
-                        # Re-evaluate transient lock/status without re-reading JSON
                         locked = is_locked(workspace)
-                        summary["active"] = locked
-                        if summary.get("status") == "running" and not locked:
-                            summary["status"] = "interrupted"
-                        summary["can_resume"] = (
-                            not locked and summary.get("status") in {"created", "failed", "interrupted"}
-                        )
-                        results.append(summary)
-                        continue
+                        # If lock state changed since caching, recompute once so stage/authorize/resume flags stay exact
+                        if bool(summary.get("active")) == locked:
+                            if summary.get("status") == "running" and not locked:
+                                summary["status"] = "interrupted"
+                            can_auth = bool(not locked and summary.get("can_authorize"))
+                            summary["can_authorize"] = can_auth
+                            summary["can_edit_storyboard"] = can_auth
+                            summary["can_resume"] = (
+                                not locked
+                                and not can_auth
+                                and summary.get("status") in {"created", "failed", "interrupted"}
+                            )
+                            results.append(summary)
+                            continue
 
                 summary = summarize(workspace, is_active)
                 if not summary:

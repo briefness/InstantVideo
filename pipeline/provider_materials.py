@@ -147,12 +147,20 @@ def _source(image: str) -> tuple[dict, dict] | None:
     if not path.exists():
         return None
     record = _read(path)
-    source = _read(receipt_path(record['video']))
+    video_path = Path(record['video'])
+    if not video_path.exists():
+        img_resolved = Path(image).resolve()
+        for anc in img_resolved.parents:
+            candidate = anc / 'shots' / video_path.name
+            if candidate.is_file() and receipt_path(candidate).exists():
+                video_path = candidate
+                break
+    source = _read(receipt_path(video_path))
     try:
         matches = (record.get('version') == VERSION and source.get('version') == VERSION
             and record['image_sha256'] == _hash(Path(image))
             and record['video_sha256'] == source['video_sha256']
-            and source['video_sha256'] == _hash(Path(record['video']))
+            and source['video_sha256'] == _hash(video_path)
             and source['base_url'] == config.ARK_BASE_URL_SEEDANCE)
     except (OSError, KeyError, TypeError):
         matches = False
@@ -187,7 +195,7 @@ def material_plan(images: list[str], role: str | None, *, live: bool = False,
     control = (execution or {}).get('successor_previs') or {}
     modeled = control.get('score', {}).get('render_operation') == 'modeled_successor'
     if modeled and (not any(sources) or role != 'reference_image' or not (
-            control.get('url') or control.get('transport') == 'quick_tunnel')):
+            control.get('url') or control.get('transport') in ('quick_tunnel', 'object_storage'))):
         raise GenerationReadinessError('建模续拍须有已登记的承接观察及可托管的动态预演')
     if modeled:
         cut = ((execution or {}).get('motion_match') or {}).get('cut_seconds')

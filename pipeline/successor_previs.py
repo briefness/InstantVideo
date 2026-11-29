@@ -176,6 +176,7 @@ def prepare_control(shot, keys, root, *, hosting=None, cached=None, cast=(), ref
         score['entry_profile'] = {key:match[key] for key in ('decay_seconds','carry_fraction')}
     if not .4 <= score['aspect'] <= 2.5 or not 2 <= score['duration'] <= 15:
         raise ValueError('动态预演画幅或时长超出 Fast 素材范围')
+    rhythm_baseline = cached_score if cached is not None else ((shot.get('successor_previs') or {}).get('score') if isinstance(shot.get('successor_previs'), dict) else None)
     for i,b in enumerate(beats):
         start,end = b['start_seconds'],b['end_seconds']
         accent=b.get('effect_at_seconds')
@@ -204,14 +205,14 @@ def prepare_control(shot, keys, root, *, hosting=None, cached=None, cast=(), ref
                 event['via_unit'] = np.maximum(actor['unit'],gap/4).tolist()
             event['linked'] = bool(b.get('flow_from_previous'))
             slot = shot.get('production_slot') or {}
-            if (cached is not None and 'character_rhythm' not in (cached_score or {})
+            if (rhythm_baseline is not None and 'character_rhythm' not in rhythm_baseline
                     and slot.get('performance_team') and slot.get('choreography')!='exact'):
                 quality = (shot.get('performer_qualities') or {}).get(b['actor'])
                 if quality:
                     from pipeline.film_crew import QUALITIES
                     event['performance_bias'] = list(QUALITIES[quality])
         score['beats'].append(event)
-    if not legacy and (cached is None or 'character_rhythm' in (cached_score or {})):
+    if not legacy and (rhythm_baseline is None or 'character_rhythm' in rhythm_baseline):
         from pipeline.film_crew import apply_character_rhythm
         apply_character_rhythm(score, shot)
     if version==VERSION and (shot.get('production_slot') or {}).get('choreography')!='exact':
